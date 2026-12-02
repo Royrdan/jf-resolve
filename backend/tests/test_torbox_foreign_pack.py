@@ -120,3 +120,12 @@ def test_pick_file_id_skips_chinese_dub_folder():
 def test_dub_path_marker_ignores_subtitle_note():
     assert T.FOREIGN_DUB_PATH.search("中文配音 (中文字幕)")
     assert not T.FOREIGN_DUB_PATH.search("英文配音 (中文 + 英文字幕)")
+
+
+def test_same_tier_prefers_bigger_file():
+    small = {"id": 4, "name": "Bluey.S01-S3.1080p.bilibili.WEBRip.2.0.x264-APEXFORCE",
+             "files": [{"id": 41, "size": 47 << 20, "name": "x/英文配音/Bluey.S02E51.1080p.bilibili.WEBRip.mp4"}]}
+    big = {"id": 5, "name": "Bluey.2018.S02.1080p.BluRay.H264-REACTANT",
+           "files": [{"id": 51, "size": 646 << 20, "name": "Bluey.2018.S02.1080p.BluRay.H264-REACTANT/Bluey.2018.S02E51.1080p.BluRay.H264-REACTANT.mkv"}]}
+    s, served = _svc([small, big])
+    assert asyncio.run(s.find_episode_stream("Bluey", 2, 51, "auto")) == "https://cdn/5/51"

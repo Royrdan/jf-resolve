@@ -500,7 +500,7 @@ class TorBoxService:
         prefer_english: bool,
         min_bytes: int,
     ) -> List[tuple]:
-        """Return [(score, file_id, name)] for playable, matching files."""
+        """Return [(score, file_id, name, size)] for playable, matching files."""
         matches: List[tuple] = []
         for f in files:
             name = self._file_name(f)
@@ -527,7 +527,7 @@ class TorBoxService:
             if strict_quality and pref_rank > 0 and q_rank > 0 and q_rank != pref_rank:
                 continue
             score = 10 - abs(q_rank - pref_rank) - deprioritise_penalty(low)
-            matches.append((score, f.get("id"), name))
+            matches.append((score, f.get("id"), name, f.get("size", 0)))
         return matches
 
     @staticmethod
@@ -555,7 +555,13 @@ class TorBoxService:
         use_index: int,
     ) -> Optional[str]:
         """Shared tail for find_*: quality-floor, clamp, then requestdl walk."""
-        matches = sorted(matches_by_torrent, key=lambda x: x[0], reverse=True)
+        # Size breaks ties inside a quality tier. The tier comes from the "1080p"
+        # in the name, which says nothing about bitrate: Bluey S02E51 (2026-12-02)
+        # served a 47 MB bilibili rip over a 646 MB BluRay and 382 MB DSNP 5.1
+        # copy of the same episode, all "1080p", purely on library order.
+        matches = sorted(
+            matches_by_torrent, key=lambda x: (x[0], x[4]), reverse=True
+        )
         if not matches:
             return None
 
@@ -573,7 +579,7 @@ class TorBoxService:
         start = use_index if use_index < len(matches) else 0
         order = [start] + [i for i in range(len(matches)) if i != start]
         for i in order:
-            _score, torrent_id, file_id, name = matches[i]
+            _score, torrent_id, file_id, name, _size = matches[i]
             url = await self.request_dl(torrent_id, file_id)
             if url:
                 log_service.info(f"TorBox: library hit → {name} → {url[:80]}...")
@@ -613,11 +619,11 @@ class TorBoxService:
         scored: List[tuple] = []
         for t in candidates:
             files = t.get("files") or await self.list_files(t.get("id"))
-            for s, fid, name in self._score_files(
+            for s, fid, name, size in self._score_files(
                 files, ep_re, pref_rank, strict_quality, block_cam,
                 prefer_english, min_bytes=0,
             ):
-                scored.append((s, t.get("id"), fid, name))
+                scored.append((s, t.get("id"), fid, name, size))
 
         return await self._resolve_from_matches(
             scored, pref_rank, strict_quality, use_index
@@ -653,11 +659,11 @@ class TorBoxService:
         scored: List[tuple] = []
         for t in candidates:
             files = t.get("files") or await self.list_files(t.get("id"))
-            for s, fid, name in self._score_files(
+            for s, fid, name, size in self._score_files(
                 files, None, pref_rank, strict_quality, block_cam,
                 prefer_english, min_bytes=100 * 1024 * 1024,
             ):
-                scored.append((s, t.get("id"), fid, name))
+                scored.append((s, t.get("id"), fid, name, size))
 
         return await self._resolve_from_matches(
             scored, pref_rank, strict_quality, use_index
