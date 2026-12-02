@@ -92,3 +92,31 @@ def test_name_classifier():
     assert T.is_foreign_only_release(UKR_PACK["name"])
     assert not T.is_foreign_only_release(ENG_PACK["name"])
     assert not T.is_foreign_only_release(MULTI_PACK["name"])  # English present; ffprobe gate decides
+
+
+# Regression (2026-12-02): Bluey S02E51 played Mandarin. The pack ships every
+# episode in an English-dub folder AND a Chinese-dub folder, same filename.
+_BLUEY_ROOT = "Bluey.S01-S3.1080p.bilibili.WEBRip.2.0.x264-APEXFORCE/" * 3
+BLUEY_PACK = {
+    "id": 3,
+    "name": "Bluey.S01-S3.1080p.bilibili.WEBRip.2.0.x264-APEXFORCE",
+    "files": [
+        {"id": 11, "size": 1, "name": _BLUEY_ROOT + "中文配音 (中文字幕)/第二季 (Season 2)/Bluey.S02E51.1080p.bilibili.WEBRip.2.0.x264-APEXFORCE.mp4"},
+        {"id": 12, "size": 1, "name": _BLUEY_ROOT + "英文配音 (中文 + 英文字幕)/第二季 (Season 2)/Bluey.S02E51.1080p.bilibili.WEBRip.2.0.x264-APEXFORCE.mp4"},
+    ],
+}
+
+
+def test_multilang_pack_serves_english_dub_folder():
+    s, served = _svc([BLUEY_PACK])
+    assert asyncio.run(s.find_episode_stream("Bluey", 2, 51, "auto")) == "https://cdn/3/12"
+
+
+def test_pick_file_id_skips_chinese_dub_folder():
+    s = T.TorBoxService.__new__(T.TorBoxService)
+    assert s._pick_file_id(BLUEY_PACK["files"], 2, 51, None) == 12
+
+
+def test_dub_path_marker_ignores_subtitle_note():
+    assert T.FOREIGN_DUB_PATH.search("中文配音 (中文字幕)")
+    assert not T.FOREIGN_DUB_PATH.search("英文配音 (中文 + 英文字幕)")

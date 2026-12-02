@@ -35,6 +35,17 @@ from .rd_service import (
     deprioritise_penalty,
 )
 
+# Foreign-dub FOLDER markers inside multi-language packs. Bluey S02E51
+# (2026-12-02) played Mandarin from "Bluey.S01-S3...bilibili...APEXFORCE",
+# which ships every episode twice: "英文配音 (中文 + 英文字幕)" (English dub)
+# and "中文配音 (中文字幕)" (Chinese dub). Same filename, untagged audio — the
+# folder name is the only signal. Note "中文" alone also appears in the English
+# folder's subtitle note, so match dub phrases, not the bare language word.
+FOREIGN_DUB_PATH = re.compile(
+    r"(?:中文|国语|國語|粤语|粵語|普通话|普通話|日语|日語|日文|韩语|韓語|韩文|韓文)\s*配音"
+    r"|中配|国配|國配|粤配|粵配|日配|吹替|国语版|國語版|粤语版|粵語版"
+)
+
 
 class TorBoxService:
     """Resolves torrent infohashes / library items to direct TorBox CDN URLs."""
@@ -274,6 +285,11 @@ class TorBoxService:
         candidates = [
             f for f in vids if not RDService._is_extras_path(self._file_name(f))
         ] or vids
+        # Multi-language packs: prefer a non-dub folder copy of the same file
+        # (see FOREIGN_DUB_PATH). Falls back to everything if that empties it.
+        candidates = [
+            f for f in candidates if not FOREIGN_DUB_PATH.search(self._file_name(f))
+        ] or candidates
 
         if season is not None and episode is not None:
             ep_pat = RDService._episode_pattern(season, episode)
@@ -501,7 +517,9 @@ class TorBoxService:
                 continue
             if _has_denied_video_codec(low):
                 continue
-            if prefer_english and FOREIGN_DUB_RELEASE.search(low):
+            if prefer_english and (
+                FOREIGN_DUB_RELEASE.search(low) or FOREIGN_DUB_PATH.search(name)
+            ):
                 continue
             q_rank = RDService._quality_rank(low)
             if block_cam and q_rank == 0.5:
