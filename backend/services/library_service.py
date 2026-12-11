@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.library_item import LibraryItem
 from .anthology_resolver import AnthologyResolver
+from .jellyfin_ingest import JellyfinIngest
 from .log_service import log_service
 from .settings_manager import SettingsManager
 from .stremio_service import StremioService
@@ -235,9 +236,18 @@ class LibraryService:
 
         self.db.add(item)
 
+        # Jellyfin ingest add-on (setting jellyfin_ingest_plugin): announce the
+        # folder BEFORE it exists so Jellyfin's watcher doesn't refresh the whole
+        # library root, then hand it over once the files are written. Any failure
+        # falls back to normal folder watching. See services/jellyfin_ingest.py.
+        ingest = JellyfinIngest(self.settings)
+        ingest_begun = await ingest.begin(str(full_path))
+
         await self._create_strm_files(item, details, quality_versions)
         await self.db.commit()
         await self.db.refresh(item)
+        if ingest_begun:
+            await ingest.complete(str(full_path))
         # Targeted scan of just this item's folder (fast) instead of a full
         # library refresh — critical now the library is a network share and
         # Jellyfin's real-time monitor can't see remote writes.
