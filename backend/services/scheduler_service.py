@@ -100,6 +100,12 @@ class SchedulerService:
                 id=job_id,
                 name="Auto-populate library",
                 replace_existing=True,
+                # Both nightly jobs fire at 3:00. APScheduler drops a job that
+                # starts more than misfire_grace_time (default 1s) late, so the
+                # second one was silently skipped every night ("was missed by
+                # 0:00:01"). Allow an hour of lateness; coalesce a backlog to one run.
+                misfire_grace_time=3600,
+                coalesce=True,
             )
             log_service.info(f"Auto-populate scheduled: {frequency}")
         else:
@@ -130,6 +136,12 @@ class SchedulerService:
                 id=job_id,
                 name="Update TV series",
                 replace_existing=True,
+                # Both nightly jobs fire at 3:00. APScheduler drops a job that
+                # starts more than misfire_grace_time (default 1s) late, so the
+                # second one was silently skipped every night ("was missed by
+                # 0:00:01"). Allow an hour of lateness; coalesce a backlog to one run.
+                misfire_grace_time=3600,
+                coalesce=True,
             )
             log_service.info(f"Series update scheduled: {frequency}")
         else:

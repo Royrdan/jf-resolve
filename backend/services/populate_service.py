@@ -134,6 +134,16 @@ class PopulateService:
 
                     if await self.library.is_in_library(tmdb_id, media_type):
                         continue
+                    if media_type == "tv" and not await self._tv_has_watchable_episode(
+                        tmdb_id
+                    ):
+                        # Not added, so it stays a candidate and is picked up on
+                        # a later night once its first episode clears the buffer.
+                        log_service.info(
+                            f"Auto-populate skipped tv {tmdb_id}: no episode past "
+                            f"the release buffer yet"
+                        )
+                        continue
                     try:
                         await self.library.add_to_library(
                             tmdb_id=tmdb_id,
@@ -157,6 +167,32 @@ class PopulateService:
             "added_count": added_count,
             "message": f"Successfully added {added_count} items to library",
         }
+
+    async def _tv_has_watchable_episode(self, tmdb_id: int) -> bool:
+        """
+        True when at least one episode of the show would get STRM files today.
+
+        The add itself skips episodes still inside release_buffer_days, so a
+        show added the week it premieres lands in Jellyfin as an empty folder
+        ("no episodes"). Judge by the show's first air date: if the first
+        episode is past the buffer, the add writes at least that one. Only
+        applies while filter_unreleased is on; any lookup error -> allow the add
+        (same behaviour as before this check existed).
+        """
+        if not await self.settings.get("filter_unreleased", True):
+            return True
+        try:
+            details = await self.tmdb.get_tv_details(tmdb_id)
+        except Exception as e:
+            log_service.warning(f"Auto-populate: TMDB lookup for tv {tmdb_id} failed: {e}")
+            return True
+        first = details.get("first_air_date")
+        if not first:
+            return False
+        buffer_days = await self.settings.get("release_buffer_days", 0)
+        return LibraryService._episode_released(
+            {"air_date": first}, True, buffer_days
+        )
 
     async def _collect_provider_items(
         self, kids: bool, budget: int, excluded_ids: List[int]
