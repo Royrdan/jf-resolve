@@ -79,7 +79,7 @@ _FOREIGN_AUDIO_MARKER = re.compile(
     # Added 2026-09-20 from the real rejection log: Ukrainian (the "Hurtom"
     # release group) and Nordic multi-packs were producing foreign-default-audio
     # rejections while scoring as UNMARKED, because no marker here matched them.
-    r"ukr|ukrainian|ukrdub|nordic|nordisk|swesub|norwegian|finnish|"
+    r"ukr|ukrainian|ukrdub|uaflix|uakino|nordic|nordisk|swesub|norwegian|finnish|"
     r"dutch|portuguese|brazilian|arabic|thai|vietnamese|japanese|jpn|"
     r"chinese|mandarin|cantonese|romanian|bulgarian|serbian|croatian|slovak)\b",
     re.IGNORECASE,

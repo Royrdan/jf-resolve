@@ -129,3 +129,19 @@ def test_same_tier_prefers_bigger_file():
            "files": [{"id": 51, "size": 646 << 20, "name": "Bluey.2018.S02.1080p.BluRay.H264-REACTANT/Bluey.2018.S02E51.1080p.BluRay.H264-REACTANT.mkv"}]}
     s, served = _svc([small, big])
     assert asyncio.run(s.find_episode_stream("Bluey", 2, 51, "auto")) == "https://cdn/5/51"
+
+
+def test_uaflix_release_is_foreign_only():
+    """2026-12-22: "Unbearable Christmas" resumed in another language. Its audio
+    was tagged `und` and the group name (Uaflix, Ukrainian) was the only signal."""
+    from backend.services.stremio_service import is_foreign_only_release
+
+    assert is_foreign_only_release(
+        "Unbearable.Christmas.2026.1080p.WEBRip.x264.AAC.Uaflix"
+    )
+    assert not is_foreign_only_release(
+        "Unbearable Christmas (2026) [2160p] [4K] [WEB] [5.1] [YTS.GG - YTS.BZ]"
+    )
+    assert not is_foreign_only_release(
+        "Unbearable Christmas 2026 1080p WEB-DL HEVC x265 5.1 BONE"
+    )
