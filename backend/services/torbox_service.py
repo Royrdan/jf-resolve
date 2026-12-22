@@ -221,16 +221,35 @@ class TorBoxService:
             return data[0].get("files", []) or []
         return []
 
+    LIBRARY_PAGE = 1000  # TorBox returns at most this many per call
+
     async def get_library(self) -> List[Dict]:
-        """All torrents in the user's TorBox library."""
-        resp = await self._request(
-            "GET", "/torrents/mylist", params={"bypass_cache": "true"}
-        )
-        data = self._envelope(resp)
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            return [data]
+        """EVERY torrent in the user's TorBox library, or [] if any page fails.
+
+        Never a partial list: spare clean-up treats a torrent that is missing here
+        as one we added ourselves, so a cut-off list could get the user's own
+        torrents deleted. (One call silently stops at 1000; the account had 1924.)
+        """
+        library: Dict = {}
+        for page in range(50):
+            resp = await self._request(
+                "GET",
+                "/torrents/mylist",
+                params={
+                    "bypass_cache": "true",
+                    "offset": page * self.LIBRARY_PAGE,
+                    "limit": self.LIBRARY_PAGE,
+                },
+            )
+            data = self._envelope(resp)
+            if isinstance(data, dict):
+                data = [data]
+            if not isinstance(data, list):
+                return []
+            before = len(library)
+            library.update({t.get("id"): t for t in data})
+            if len(data) < self.LIBRARY_PAGE or len(library) == before:
+                return list(library.values())
         return []
 
     async def _library(self) -> List[Dict]:

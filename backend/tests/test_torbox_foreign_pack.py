@@ -145,3 +145,25 @@ def test_uaflix_release_is_foreign_only():
     assert not is_foreign_only_release(
         "Unbearable Christmas 2026 1080p WEB-DL HEVC x265 5.1 BONE"
     )
+
+
+def _paged(pages):
+    s = T.TorBoxService("k")
+
+    async def _request(method, path, params=None, **k):
+        return pages[params["offset"] // 1000]
+
+    s._request = _request
+    s._envelope = lambda r: r
+    return s
+
+
+def test_library_reads_every_page():
+    """TorBox stops at 1000 per call; the hidden rest looked like our own spares."""
+    pages = [[{"id": i} for i in range(1000)], [{"id": i} for i in range(1000, 1924)]]
+    assert len(asyncio.run(_paged(pages).get_library())) == 1924
+
+
+def test_library_is_never_partial():
+    pages = [[{"id": i} for i in range(1000)], None]
+    assert asyncio.run(_paged(pages).get_library()) == []
