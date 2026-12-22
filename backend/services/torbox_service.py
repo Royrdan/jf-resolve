@@ -59,8 +59,19 @@ class TorBoxService:
     _last_call = 0.0
     MIN_INTERVAL = 0.25  # seconds between TorBox calls
 
+    # infohash -> monotonic time last resolved, shared by all instances, so spare
+    # clean-up never deletes a torrent another play is busy with.
+    recently_resolved: Dict[str, float] = {}
+
+    # Per-resolve state (an instance lives for one request).
+    exclude_hashes: frozenset = frozenset()   # copies the library lookup must skip
+    library_snapshot: Optional[List[Dict]] = None
+    last_hit: Optional[Dict] = None           # identity of the last library hit
+
     def __init__(self, api_key: str):
         self.api_key = api_key
+        # Hashes this resolve put in the library that were not there before.
+        self.added_hashes: set = set()
         self.headers = {
             "Authorization": f"Bearer {api_key}",
             # TorBox's API is behind Cloudflare, which blocks default Python client
@@ -222,6 +233,50 @@ class TorBoxService:
             return [data]
         return []
 
+    async def _library(self) -> List[Dict]:
+        """The library, fetched once per resolve."""
+        if self.library_snapshot is None:
+            self.library_snapshot = await self.get_library()
+        return self.library_snapshot
+
+    async def delete_torrent(self, torrent_id: int) -> bool:
+        """Remove ONE torrent from the account."""
+        if not isinstance(torrent_id, int):
+            return False
+        resp = await self._request(
+            "POST",
+            "/torrents/controltorrent",
+            json={"torrent_id": torrent_id, "operation": "delete"},
+        )
+        if resp is None or resp.status_code != 200:
+            return False
+        try:
+            return bool(resp.json().get("success"))
+        except Exception:
+            return False
+
+    async def resolve_pick(
+        self,
+        infohash: str,
+        file_id: Optional[int],
+        name: str,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
+    ) -> Optional[str]:
+        """Fresh link for a copy we served before; re-adds it if it was removed."""
+        for t in await self._library():
+            if str(t.get("hash", "")).lower() != infohash:
+                continue
+            files = t.get("files") or await self.list_files(t.get("id"))
+            if file_id is None or file_id not in {f.get("id") for f in files}:
+                file_id = self._pick_file_id(files, season, episode, name)
+            if file_id is None:
+                return None
+            return await self.request_dl(t.get("id"), file_id)
+        return await self.resolve_infohash(
+            infohash, season, episode, filename_hint=name
+        )
+
     async def request_dl(self, torrent_id: int, file_id: int) -> Optional[str]:
         """Request a direct, range-capable CDN URL for one file.
 
@@ -352,6 +407,7 @@ class TorBoxService:
         direct CDN link is returned.
         """
         infohash = infohash.lower()
+        TorBoxService.recently_resolved[infohash] = time.monotonic()
 
         cached = await self.check_cached(infohash)
         if not cached:
@@ -359,6 +415,15 @@ class TorBoxService:
                 f"TorBox: infohash {infohash[:8]} not cached — skipping candidate."
             )
             return None
+
+        # Note it BEFORE the call: the pre-flight race cancels losers mid-request,
+        # and TorBox may still have added the torrent. With no snapshot (or an
+        # empty one, which may be a failed read) we can't tell ours from the
+        # user's, so it is left alone.
+        if self.library_snapshot and infohash not in {
+            str(t.get("hash", "")).lower() for t in self.library_snapshot
+        }:
+            self.added_hashes.add(infohash)
 
         torrent_id = await self.create_torrent(infohash)
         if torrent_id is None:
@@ -582,6 +647,17 @@ class TorBoxService:
             _score, torrent_id, file_id, name, _size = matches[i]
             url = await self.request_dl(torrent_id, file_id)
             if url:
+                torrent = next(
+                    (t for t in self.library_snapshot or [] if t.get("id") == torrent_id),
+                    {},
+                )
+                self.last_hit = {
+                    "infohash": str(torrent.get("hash", "")).lower(),
+                    "file_id": file_id,
+                    "name": torrent.get("name", ""),
+                    "file": name,
+                    "rank": RDService._quality_rank(name),
+                }
                 log_service.info(f"TorBox: library hit → {name} → {url[:80]}...")
                 return url
         return None
@@ -602,10 +678,11 @@ class TorBoxService:
         title_words = [w for w in RDService._normalise(show_title).split() if len(w) > 1]
         pref_rank = RDService._preferred_rank(preferred_quality)
 
-        library = await self.get_library()
+        library = await self._library()
         candidates = [
             t for t in library
-            if self._title_matches(t.get("name", ""), title_words)
+            if str(t.get("hash", "")).lower() not in self.exclude_hashes
+            and self._title_matches(t.get("name", ""), title_words)
             and self._season_in_name(t.get("name", ""), season)
         ]
         candidates = self._drop_foreign_packs(candidates, prefer_english)
@@ -643,10 +720,11 @@ class TorBoxService:
         title_words = [w for w in RDService._normalise(movie_title).split() if len(w) > 1]
         pref_rank = RDService._preferred_rank(preferred_quality)
 
-        library = await self.get_library()
+        library = await self._library()
         candidates = [
             t for t in library
-            if self._title_matches(t.get("name", ""), title_words)
+            if str(t.get("hash", "")).lower() not in self.exclude_hashes
+            and self._title_matches(t.get("name", ""), title_words)
             and (not year or str(year) in RDService._normalise(t.get("name", "")))
         ]
         candidates = self._drop_foreign_packs(candidates, prefer_english)

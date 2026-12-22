@@ -5,6 +5,8 @@ from .library_item import LibraryItem
 from .media_segment import MediaSegment
 from .season_fingerprint import SeasonFingerprint
 from .setting import Setting
+from .stream_memory import AddedTorrent, RejectedCopy, StreamPick
 from .user import User
 
-__all__ = ["User", "LibraryItem", "Setting", "FailoverState", "MediaSegment", "SeasonFingerprint"]
+__all__ = ["User", "LibraryItem", "Setting", "FailoverState", "MediaSegment", "SeasonFingerprint",
+           "AddedTorrent", "RejectedCopy", "StreamPick"]

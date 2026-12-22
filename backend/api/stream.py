@@ -24,7 +24,7 @@ from ..services.rd_service import (
     RD_BLOCKED_RELEASE_TAGS,
     rd_filename_blocked,
 )
-from ..services import resolve_progress
+from ..services import pick_memory, resolve_progress
 from ..services.torbox_service import TorBoxService
 from ..services.settings_manager import SettingsManager
 from ..services.stream_validator import (
@@ -33,8 +33,13 @@ from ..services.stream_validator import (
     DEFAULT_VIDEO_DENYLIST,
     StreamValidator,
     ValidationPolicy,
+    _norm_lang,
 )
-from ..services.stremio_service import StremioService, CAM_PATTERN
+from ..services.stremio_service import (
+    CAM_PATTERN,
+    StremioService,
+    is_foreign_only_release,
+)
 from ..services.tmdb_service import TMDBService
 from ..services import tracker_scrape
 from ..services.stremthru_service import StremThruService
@@ -412,6 +417,21 @@ async def resolve_stream(
     cache_key = _resolve_cache_key(
         media_type, tmdb_id, season, episode, quality, index
     )
+    # Did the copy we would serve again actually play last time? Checked before
+    # the cache: a bad copy would otherwise be replayed for the whole TTL.
+    feedback_settings = SettingsManager(db)
+    await feedback_settings.load_cache()
+    remember_picks = await feedback_settings.get("remember_picks_enabled", True)
+    if remember_picks:
+        title_key = (
+            f"movie:{tmdb_id}" if media_type == "movie"
+            else f"tv:{tmdb_id}:{season}:{episode}"
+        )
+        if await pick_memory.check_feedback(
+            cache_key, title_key, feedback_settings
+        ) != "ok":
+            RESOLVE_CACHE.pop(cache_key, None)
+
     if cache_key in RESOLVE_CACHE:
         ts, cached_url = RESOLVE_CACHE[cache_key]
         if time.time() - ts < RESOLVE_CACHE_TTL:
@@ -502,6 +522,8 @@ async def resolve_stream(
     # releases it; released only if we actually took it.
     resolve_lock = _acquire_resolve_lock(cache_key)
     lock_held = False
+    debrid_svc = None  # hoisted for the finally
+    direct_fallback_url = None  # hoisted for the except
     stremio = None  # hoisted: the finally references it, and the coalesced
                     # cache-hit can return before its in-body assignment
 
@@ -664,6 +686,20 @@ async def resolve_stream(
                 for lang in probe.sub_langs
             )
 
+        _pref_audio_set = {_norm_lang(l) for l in preferred_audio_langs}
+
+        def _is_labelled(probe) -> bool:
+            """True when the audio that will play is LABELLED as preferred.
+
+            The validator passes unlabelled audio, because plenty of English
+            releases carry no label. So do foreign dubs (Uaflix, 2026-12-22), so
+            an unlabelled copy is held back while a labelled one is looked for."""
+            return (
+                not prefer_english_audio
+                or probe.default_audio_lang is None
+                or probe.default_audio_lang in _pref_audio_set
+            )
+
         def _is_fully_acceptable(probe) -> bool:
             """Would the serial walk SERVE this probe outright (no deferral)?"""
             return (
@@ -671,6 +707,7 @@ async def resolve_stream(
                 and probe.has_decodable_audio
                 and (not require_decodable_audio or probe.default_audio_decodable)
                 and _has_preferred_sub(probe)
+                and _is_labelled(probe)
             )
 
         validation_enabled = await settings.get("stream_validation_enabled", True)
@@ -710,45 +747,134 @@ async def resolve_stream(
                     "serving streams unvalidated"
                 )
 
-        # A direct library hit whose DEFAULT audio is DTS/TrueHD (but which does
-        # carry a decodable secondary track) is deferred here and used only if the
-        # walk finds no decodable-default source (see the fallback chain below).
+        # A direct library hit that is playable but not ideal (default audio is
+        # DTS/TrueHD, or its language is unlabelled) is deferred here and used only
+        # if the walk finds nothing better (see the fallback chain below).
         direct_fallback_url = None
-        if rd_api_key_val and rd_direct_enabled:
+        rd_target_quality = quality
+        rd_strict_quality = bool(quality and quality.lower() != "auto")
+        if not quality or quality == "auto":
+            rd_target_quality = await settings.get("series_preferred_quality", "1080p")
+
+        # One service instance per resolve, so the library is fetched once and the
+        # torrents we add along the way are known.
+        debrid_svc = debrid_service_cls(rd_api_key_val) if rd_api_key_val else None
+        use_memory = remember_picks and debrid_provider == "torbox"
+        # resolved url -> (infohash, file id, release name), to remember the pick
+        served_refs: dict = {}
+        blocked, skipped = set(), set()
+        if use_memory:
+            blocked, skipped = await pick_memory.get_rejected(state_key)
+
+        async def _reject_if_bad(infohash, reason, url=None) -> None:
+            """Block a copy for this title, but only on proof that it is bad."""
+            if not (use_memory and infohash):
+                return
+            if reason == "probe_failed" and url:
+                async with httpx.AsyncClient(verify=False) as c:
+                    if await pick_memory.is_dead_link(c, url):
+                        reason = "dead_link"
+            if pick_memory.is_hard(reason):
+                blocked.add(infohash.lower())
+                await pick_memory.reject(state_key, infohash, reason)
+
+        async def _remember(url) -> None:
+            ref = served_refs.get(url)
+            if use_memory and ref and ref[0]:
+                await pick_memory.save_pick(cache_key, *ref)
+
+        # --- The copy served last time -----------------------------------------
+        # Resuming must open the same file, not whatever ranks first today.
+        if use_memory and debrid_svc is not None:
+            pick = await pick_memory.get_pick(cache_key)
+            if pick is not None and (
+                pick.infohash in blocked | skipped
+                or (prefer_english_audio and is_foreign_only_release(pick.name))
+            ):
+                pick = None
+            if pick is not None:
+                resolve_progress.publish(
+                    cache_key, "library", f"Opening the copy of {label} you had before…"
+                )
+                try:
+                    pick_url = await debrid_svc.resolve_pick(
+                        pick.infohash, pick.file_id, pick.name, season, episode
+                    )
+                    reason = "" if pick_url else "no_link"
+                    if pick_url and validator is not None:
+                        probe = await validator.validate(pick_url)
+                        reason = "" if probe.ok else probe.reason
+                        if probe.ok and require_decodable_audio and (
+                            not probe.has_decodable_audio
+                        ):
+                            reason = "undecodable_audio"
+                    if not reason:
+                        log_service.info(
+                            f"pick memory: {state_key} reusing {pick.infohash[:8]}"
+                        )
+                        RESOLVE_CACHE[cache_key] = (time.time(), pick_url)
+                        resolve_progress.finish(
+                            cache_key, True, "Same copy as last time — starting playback"
+                        )
+                        return RedirectResponse(url=pick_url, status_code=302)
+                    log_service.info(
+                        f"pick memory: {pick.infohash[:8]} no longer usable for "
+                        f"{state_key} ({reason}) — choosing again"
+                    )
+                    await _reject_if_bad(pick.infohash, reason, pick_url)
+                    skipped.add(pick.infohash)  # this request only, unless blocked
+                except Exception as e:
+                    log_service.warning(
+                        f"pick memory: reuse failed for {state_key} "
+                        f"([{type(e).__name__}] {e}) — choosing again"
+                    )
+
+        if debrid_svc is not None and rd_direct_enabled:
             resolve_progress.publish(
                 cache_key,
                 "library",
                 f"Checking your {_pretty_provider(debrid_provider)} library for {label}…",
                 provider=debrid_provider,
             )
-            rd_target_quality = quality
-            rd_strict_quality = bool(quality and quality.lower() != "auto")
-            if not quality or quality == "auto":
-                rd_target_quality = await settings.get("series_preferred_quality", "1080p")
-
             try:
                 if media_title:
-                    rd = debrid_service_cls(rd_api_key_val)
+                    rd = debrid_svc
                     rd_url = None
-
-                    if media_type == "tv":
-                        rd_url = await rd.find_episode_stream(
-                            media_title, season, episode, rd_target_quality,
-                            use_index, strict_quality=rd_strict_quality,
-                            block_cam=block_cam, prefer_english=prefer_english_audio,
+                    first_rank = None
+                    # Always the best copy first. This used to start at the failover
+                    # index, which advances on elapsed time, not on failure: every
+                    # second play skipped the best copy. Now the next copy is tried
+                    # only after this one fails its check, and only within the same
+                    # quality; below that the full search does better.
+                    for _attempt in range(4 if debrid_provider == "torbox" else 1):
+                        if debrid_provider == "torbox":
+                            rd.exclude_hashes = frozenset(blocked | skipped)
+                            rd.last_hit = None
+                        if media_type == "tv":
+                            rd_url = await rd.find_episode_stream(
+                                media_title, season, episode, rd_target_quality,
+                                0, strict_quality=rd_strict_quality,
+                                block_cam=block_cam, prefer_english=prefer_english_audio,
+                            )
+                        else:
+                            rd_url = await rd.find_movie_stream(
+                                media_title, media_year, rd_target_quality,
+                                0, strict_quality=rd_strict_quality,
+                                block_cam=block_cam, prefer_english=prefer_english_audio,
+                            )
+                        hit = getattr(rd, "last_hit", None) or {}
+                        if not rd_url:
+                            break
+                        if first_rank is None:
+                            first_rank = hit.get("rank")
+                        elif hit.get("rank") != first_rank:
+                            rd_url = None
+                            break
+                        served_refs[rd_url] = (
+                            hit.get("infohash"), hit.get("file_id"), hit.get("name"),
                         )
-                    else:
-                        rd_url = await rd.find_movie_stream(
-                            media_title, media_year, rd_target_quality,
-                            use_index, strict_quality=rd_strict_quality,
-                            block_cam=block_cam, prefer_english=prefer_english_audio,
-                        )
-
-                    # Probe the RD library hit through the shared validator so
-                    # the language gate (and playability) applies here too — this
-                    # path bypasses the Stremio validation loop below. A foreign
-                    # dub is rejected → fall through to the Stremio addons.
-                    if rd_url and validator is not None:
+                        if validator is None:
+                            break
                         resolve_progress.publish(
                             cache_key,
                             "library",
@@ -756,36 +882,31 @@ async def resolve_stream(
                             provider=debrid_provider,
                         )
                         rd_probe = await validator.validate(rd_url)
+                        reason, usable = "", False
                         if not rd_probe.ok:
-                            log_service.info(
-                                f"{debrid_provider} direct: match rejected ({rd_probe.reason}) "
-                                f"for {state_key} — falling back to Stremio addons"
-                            )
-                            rd_url = None
+                            reason = rd_probe.reason
                         elif require_decodable_audio and not rd_probe.has_decodable_audio:
-                            # This household's player cannot decode DTS/TrueHD, so a
-                            # DTS/TrueHD-only file plays silently. The Stremio walk
-                            # hard-rejects these (require_decodable_audio); the direct
-                            # path must too, or a cached DTS-only library hit bypasses
-                            # the guard entirely and gets served + cached.
-                            log_service.info(
-                                f"{debrid_provider} direct: match rejected "
-                                f"(DTS/TrueHD-only a={rd_probe.audio_codec}) for {state_key} "
-                                f"— no player-decodable audio track; falling back to Stremio addons"
-                            )
-                            rd_url = None
+                            # Every track is DTS/TrueHD: plays silently here.
+                            reason = "undecodable_audio"
                         elif require_decodable_audio and not rd_probe.default_audio_decodable:
-                            # Default (auto-played) track is DTS/TrueHD but a
-                            # decodable secondary exists. Prefer a decodable-default
-                            # source: defer this hit and fall through to the walk;
-                            # used only if the walk finds nothing cleaner.
-                            direct_fallback_url = rd_url
-                            log_service.info(
-                                f"{debrid_provider} direct: deferring DTS/TrueHD-default hit "
-                                f"(a={rd_probe.audio_codec}) for {state_key} — preferring a "
-                                f"decodable-default source via the walk"
-                            )
-                            rd_url = None
+                            reason, usable = "default audio is DTS/TrueHD", True
+                        elif not _is_labelled(rd_probe):
+                            reason, usable = "audio language is unlabelled", True
+                        if not reason:
+                            break
+                        log_service.info(
+                            f"{debrid_provider} direct: "
+                            f"{'holding' if usable else 'rejected'} "
+                            f"{(hit.get('name') or '')[:60]!r} for {state_key} ({reason})"
+                        )
+                        if usable:
+                            direct_fallback_url = direct_fallback_url or rd_url
+                        else:
+                            await _reject_if_bad(hit.get("infohash"), reason, rd_url)
+                        rd_url = None
+                        if not hit.get("infohash"):
+                            break  # can't exclude it, so it would come straight back
+                        skipped.add(hit["infohash"])
 
                     if rd_url:
                         log_service.stream(
@@ -793,6 +914,7 @@ async def resolve_stream(
                             f"→ {rd_url[:100]}..."
                         )
                         RESOLVE_CACHE[cache_key] = (time.time(), rd_url)
+                        await _remember(rd_url)
                         resolve_progress.finish(
                             cache_key,
                             True,
@@ -1128,7 +1250,7 @@ async def resolve_stream(
         rd_resolve_enabled = await settings.get("rd_resolve_torrentio_enabled", True)
         rd_converter = None
         if rd_api_key_val and rd_resolve_enabled:
-            rd_converter = debrid_service_cls(rd_api_key_val)
+            rd_converter = debrid_svc
 
         # Safety budget for torrent-mode plays: how many candidates we'll actually
         # push through the debrid provider. The candidate loop can walk many
@@ -1195,6 +1317,19 @@ async def resolve_stream(
             raise HTTPException(
                 status_code=404, detail="No suitable stream quality found"
             )
+
+        # Copies proven bad for this title are out. Copies that were only skipped
+        # go to the back, so they are still there if nothing else works.
+        if use_memory and (blocked or skipped):
+            def _ref_hash(u):
+                return (_parse_stream_ref(u)[0] or "").lower()
+
+            candidates = [u for u in candidates if _ref_hash(u) not in blocked]
+            candidates.sort(key=lambda u: _ref_hash(u) in skipped)
+            if not candidates and direct_fallback_url is None:
+                raise HTTPException(
+                    status_code=404, detail="Every known copy has failed"
+                )
 
         # --- TorBox cached-first pre-scan -------------------------------------
         # Batch-check EVERY candidate infohash against TorBox's cache in one
@@ -1271,12 +1406,12 @@ async def resolve_stream(
         # 1080p HEVC and landing on 480p). Per-candidate validation still skips
         # genuinely dead links, and the held-quality guard prevents demotion.
         walk_start = 0
-        stream_url = candidates[walk_start]
+        stream_url = candidates[walk_start] if candidates else None
 
         log_service.stream(
             f"Resolved {state_key} quality={quality} walk_start={walk_start} "
             f"(failover_index={use_index}) attempt={state.attempt_count} → "
-            f"{stream_url[:100]}..."
+            f"{(stream_url or 'library copy only')[:100]}..."
         )
 
         # The ffprobe validator (playability + language gate) was built once up
@@ -1294,6 +1429,11 @@ async def resolve_stream(
         # foreign-dub source, so the exhausted-retries fallback 404s instead of
         # serving one of those (better "unavailable" than a camcorder/dub).
         saw_unacceptable = False
+        # Best playable copy whose audio language is unlabelled, held while a copy
+        # labelled English is looked for (bounded like the subtitle hunt).
+        held_unlabelled_url = None
+        held_unlabelled_rank = -1
+        unlabelled_scans = 0
         # Subtitle hunt state: hold the BEST-quality playable candidate that
         # lacked a usable embedded subtitle while we scan up to 3 candidates for
         # one that has subs. Quality is never demoted to get a subtitle.
@@ -1345,7 +1485,10 @@ async def resolve_stream(
                 pf_deadline = await settings.get(
                     "parallel_preflight_deadline_seconds", 12
                 )
-                pf_targets = candidates[:pf_n]
+                pf_targets = [
+                    u for u in candidates
+                    if (_parse_stream_ref(u)[0] or "").lower() not in skipped
+                ][:pf_n]
                 pf_sem = asyncio.Semaphore(max(1, pf_conc))
                 pf_winner = asyncio.Event()
                 resolve_progress.publish(
@@ -1456,7 +1599,7 @@ async def resolve_stream(
             resolve_budget = await settings.get("resolve_budget_seconds", 20)
             walk_started = time.monotonic()
 
-            for retry in range(MAX_EPISODE_RETRIES + 1):
+            for retry in range(MAX_EPISODE_RETRIES + 1 if candidates else 0):
                 if retry > 0:
                     # Hard cap on the walk. A title with no fully-acceptable
                     # source (every candidate a foreign dub / DV-without-fallback
@@ -1471,6 +1614,7 @@ async def resolve_stream(
                     resolve_elapsed = time.monotonic() - resolve_started
                     have_fallback = (
                         held_no_sub_url is not None
+                        or held_unlabelled_url is not None
                         or held_dts_default_url is not None
                         or direct_fallback_url is not None
                     )
@@ -1637,6 +1781,9 @@ async def resolve_stream(
 
                     log_service.stream(f"Final resolved URL: {resolved[:100]}...")
 
+                    if infohash:
+                        served_refs[resolved] = (infohash, None, fname or "")
+
                     # Check for season-pack episode mismatch
                     if media_type == "tv" and season is not None and episode is not None:
                         ep_match = re.search(rf's{season:02d}e(\d+)', resolved.lower())
@@ -1665,6 +1812,7 @@ async def resolve_stream(
                     if resolved_name:
                         if block_cam and CAM_PATTERN.search(resolved_name):
                             saw_unacceptable = True
+                            await _reject_if_bad(infohash, "cam_tier")
                             log_service.warning(
                                 f"Resolved file is cam-tier "
                                 f"({resolved_name[:80]}) for {state_key} "
@@ -1674,6 +1822,7 @@ async def resolve_stream(
                             continue
                         if prefer_english_audio and FOREIGN_DUB_PATTERN.search(resolved_name):
                             saw_unacceptable = True
+                            await _reject_if_bad(infohash, "foreign_dub_filename")
                             log_service.warning(
                                 f"Resolved file is a foreign dub "
                                 f"({resolved_name[:80]}) for {state_key} "
@@ -1693,6 +1842,7 @@ async def resolve_stream(
                                 resolved
                             )
                         if not probe.ok:
+                            await _reject_if_bad(infohash, probe.reason, resolved)
                             log_service.warning(
                                 f"Validation rejected stream (attempt {retry + 1}/"
                                 f"{MAX_EPISODE_RETRIES + 1}) for {state_key}: "
@@ -1720,6 +1870,7 @@ async def resolve_stream(
                         # as a subtitle/quality fallback.
                         if require_decodable_audio and not probe.has_decodable_audio:
                             no_audio_rejects += 1
+                            await _reject_if_bad(infohash, "undecodable_audio")
                             log_service.info(
                                 f"Rejected DTS/TrueHD-only source for {state_key} "
                                 f"(a={probe.audio_codec}) — no player-decodable "
@@ -1758,6 +1909,55 @@ async def resolve_stream(
                                 f"(a={probe.audio_codec}) — default audio not "
                                 f"player-decodable; preferring a decodable-default source."
                             )
+                            continue
+
+                        # Language label (soft): prefer audio LABELLED English over
+                        # unlabelled. May step down to 1080p to get it, no lower.
+                        # Quality comes from the release: TorBox links are bare ids
+                        # with no filename in them.
+                        cand_q = _QUALITY_RANK.get(
+                            stremio.detect_quality(
+                                url_to_stream.get(retry_stream_url)
+                                or {"title": fname or resolved_name or resolved}
+                            ),
+                            1,
+                        )
+                        if (
+                            held_unlabelled_url is not None
+                            and (
+                                cand_q < min(held_unlabelled_rank, _QUALITY_RANK["1080p"])
+                                # Already skipped for this title: last resort only.
+                                or (infohash or "").lower() in skipped
+                            )
+                        ):
+                            log_service.info(
+                                f"No labelled copy of {state_key} worth switching to "
+                                f"— serving the unlabelled one."
+                            )
+                            final_url = held_unlabelled_url
+                            break
+                        if not _is_labelled(probe):
+                            if held_unlabelled_url is None or cand_q > held_unlabelled_rank:
+                                held_unlabelled_url = resolved
+                                held_unlabelled_rank = cand_q
+                            unlabelled_scans += 1
+                            resolve_progress.publish(
+                                cache_key,
+                                "walk",
+                                "Playable source found — looking for one labelled "
+                                "English…",
+                                index=retry_index + 1,
+                            )
+                            if (
+                                unlabelled_scans >= 4
+                                or time.monotonic() - walk_started >= sub_hunt_budget
+                            ):
+                                log_service.info(
+                                    f"No labelled copy found for {state_key} in time — "
+                                    f"serving the best unlabelled one."
+                                )
+                                final_url = held_no_sub_url or held_unlabelled_url
+                                break
                             continue
 
                         # Subtitle preference (soft): prefer a source carrying a
@@ -1826,6 +2026,13 @@ async def resolve_stream(
         # source we held.
         if final_url is None and held_no_sub_url is not None:
             final_url = held_no_sub_url
+        # Nothing labelled English: the best unlabelled copy, library copy first.
+        if (
+            final_url is None
+            and held_unlabelled_url is not None
+            and direct_fallback_url is None
+        ):
+            final_url = held_unlabelled_url
         # Last resort: a source whose DEFAULT audio is DTS/TrueHD but which carries
         # a decodable secondary track (playable only if the player switches tracks).
         # Always ranked below any decodable-default source; above serving nothing.
@@ -1966,11 +2173,13 @@ async def resolve_stream(
                         f"Uncached-load: served freshly-loaded {ih[:8]} for "
                         f"{state_key} → {loaded[:80]}..."
                     )
+                    served_refs[loaded] = (ih, None, cname or "")
                     final_url = loaded
                     break
 
         if final_url:
             RESOLVE_CACHE[cache_key] = (time.time(), final_url)
+            await _remember(final_url)
             resolve_progress.finish(cache_key, True, "Source found — starting playback")
         elif uncached_attempted:
             # We queued an uncached download but it wasn't ready inside the wait
@@ -2023,6 +2232,19 @@ async def resolve_stream(
         return RedirectResponse(url=final_url, status_code=302)
 
     except HTTPException as e:
+        # The search came up empty, but a playable library copy was set aside
+        # while something better was looked for. Serve that rather than nothing.
+        if direct_fallback_url is not None and e.status_code == 404:
+            log_service.info(
+                f"{state_key}: nothing better found ({e.detail}) — serving the "
+                f"library copy held earlier."
+            )
+            RESOLVE_CACHE[cache_key] = (time.time(), direct_fallback_url)
+            await _remember(direct_fallback_url)
+            resolve_progress.finish(
+                cache_key, True, "Playing your library copy — starting playback"
+            )
+            return RedirectResponse(url=direct_fallback_url, status_code=302)
         # Single place that closes the progress entry out as failed — every
         # "no playable source" path in this function raises, so the loading page
         # gets the real reason instead of the app's generic wording.
@@ -2042,6 +2264,13 @@ async def resolve_stream(
         if lock_held:
             resolve_lock.release()
         _drop_resolve_lock(cache_key)
+        # Only torrents this service added itself are ever candidates for removal.
+        if (
+            isinstance(debrid_svc, TorBoxService)
+            and debrid_svc.added_hashes
+            and await feedback_settings.get("delete_spares_enabled", True)
+        ):
+            pick_memory.schedule_cleanup(debrid_svc, debrid_svc.added_hashes)
         if tmdb:
             await tmdb.close()
         if stremio:
