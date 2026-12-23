@@ -89,4 +89,6 @@ def test_filter_off_adds_everything():
 def test_nightly_jobs_tolerate_late_start():
     src = open(scheduler_service.__file__).read()
     assert src.count("misfire_grace_time=3600") == 2
-    assert src.count("coalesce=True") == 2
+    # Both nightly jobs carry the pair together. (A third job, the themed-rows
+    # tick, also coalesces but has its own shorter grace time.)
+    assert src.count("misfire_grace_time=3600,\n                coalesce=True") == 2
