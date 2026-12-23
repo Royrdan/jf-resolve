@@ -41,6 +41,7 @@ CHECK_CONCURRENCY = 3
 COPY_OUTAGE_SHARE = 0.5
 COPY_OUTAGE_MIN_ITEMS = 8
 UNCACHED_MIN_SEEDERS = 3
+MAX_IDS_LOST_PER_PASS = 2
 
 
 class DraftError(ValueError):
@@ -848,6 +849,7 @@ class ThemeService:
                     counts["ready" if item.jellyfin_id else "not_ready"] += 1
                 return counts
             folders = await self._library_folders([i for _, i in pairs])
+            changes = []
             for _, item in pairs:
                 title_id = await lookup.title_id(
                     item.media_type, item.tmdb_id, folders.get((item.media_type, item.tmdb_id))
@@ -862,6 +864,22 @@ class ThemeService:
                         # One failed episode call must not un-ready an episode
                         # whose show is still there.
                         new_id = item.jellyfin_id
+                changes.append((item, new_id))
+            # Titles do not vanish from Jellyfin in bulk. If this pass would
+            # blank many ids at once the listing is wrong (it happened: asked as
+            # a user with a rating limit, every grown-up title "disappeared"),
+            # so in that case only fill ids in and blank none.
+            had = sum(1 for i, _ in changes if i.jellyfin_id)
+            lost = sum(1 for i, new in changes if i.jellyfin_id and not new)
+            distrust = lost > max(MAX_IDS_LOST_PER_PASS, had // 10)
+            if distrust:
+                log_service.warning(
+                    f"Themes: Jellyfin listing would blank {lost} of {had} ids; "
+                    f"not believed, keeping them"
+                )
+            for item, new_id in changes:
+                if distrust and item.jellyfin_id and not new_id:
+                    new_id = item.jellyfin_id
                 if new_id != (item.jellyfin_id or None):
                     item.jellyfin_id = new_id
                 counts["ready" if new_id else "not_ready"] += 1

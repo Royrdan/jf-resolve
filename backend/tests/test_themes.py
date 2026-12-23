@@ -580,8 +580,11 @@ async def test_jellyfin_lookup_asks_as_an_admin_user_and_matches_folder_then_id(
         assert request.headers["X-Emby-Token"] == "k"
         if request.url.path == "/Users":
             return httpx.Response(200, json=[
-                {"Id": "kid", "Policy": {"IsAdministrator": False}},
-                {"Id": "boss", "Policy": {"IsAdministrator": True}},
+                # The child's profile IS an administrator here, with a rating
+                # limit. Listing as her hides every grown-up title.
+                {"Id": "kid", "Policy": {"IsAdministrator": True, "MaxParentalRating": 15}},
+                {"Id": "boss", "Policy": {"IsAdministrator": True, "MaxParentalRating": None,
+                                          "BlockUnratedItems": [], "EnableAllFolders": True}},
             ])
         if request.url.path == "/Items":
             return httpx.Response(200, json={"Items": [
@@ -630,3 +633,46 @@ async def test_jellyfin_lookup_reports_failure_instead_of_an_empty_library():
     assert await lookup.load() is False
     assert await lookup.title_id("movie", 51052) is None
     await client.aclose()
+
+
+def test_pick_user_wants_someone_who_sees_everything():
+    from backend.services.jellyfin_lookup import pick_user
+
+    kid = {"Id": "kid", "Policy": {"IsAdministrator": True, "MaxParentalRating": 15}}
+    unrated = {"Id": "u", "Policy": {"IsAdministrator": True, "BlockUnratedItems": ["Movie"]}}
+    some_folders = {"Id": "f", "Policy": {"IsAdministrator": True, "EnableAllFolders": False}}
+    guest = {"Id": "guest", "Policy": {"IsAdministrator": False}}
+    boss = {"Id": "boss", "Policy": {"IsAdministrator": True, "MaxParentalRating": None}}
+    assert pick_user([kid, unrated, some_folders, guest, boss]) == "boss"
+    assert pick_user([kid, guest]) == "guest"       # no limits beats administrator
+    assert pick_user([kid, unrated, some_folders]) is None  # nobody: no answer
+    assert pick_user([]) is None
+
+
+async def test_a_listing_that_would_blank_many_ids_is_not_believed(db):
+    for n in range(12):
+        MOVIES[710000 + n] = {"id": 710000 + n, "title": f"Ready Film Number {n:02d}",
+                              "release_date": "2020-01-01"}
+    try:
+        full = {("movie", 710000 + n): f"jf-{n}" for n in range(12)}
+        lookup = FakeLookup(titles=dict(full))
+        svc = service(db, lookup=lookup)
+        await svc.submit_draft(draft(adults=[
+            {"type": "movie", "title": f"Ready Film Number {n:02d}"} for n in range(12)]))
+        day = datetime.date(2026, 12, 20)
+
+        async def ready():
+            return sum(i["ready"] for i in (await svc.active("adults", day))["rows"][0]["items"])
+
+        assert await ready() == 12
+        # A bad listing (wrong user) shows only 3 of the 12: nothing is blanked.
+        lookup.titles = {k: v for k, v in list(full.items())[:3]}
+        await svc.reconcile()
+        assert await ready() == 12
+        # One title really gone from Jellyfin: that one is blanked.
+        lookup.titles = {k: v for k, v in list(full.items())[1:]}
+        await svc.reconcile()
+        assert await ready() == 11
+    finally:
+        for n in range(12):
+            del MOVIES[710000 + n]

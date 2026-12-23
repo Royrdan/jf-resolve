@@ -11,7 +11,9 @@ Measured on the live server (Jellyfin 10.11.11, 23 Dec 2026):
   the real 3,964, and every title added since the ingest add-on went in was
   missing - The Snowman, added by this feature, never showed up in it. With a
   user it is complete and takes ~3.4 s, so callers should not run it needlessly.
-  An administrator is used so parental limits cannot hide anything.
+  The user must be one with NO parental limits: "administrator" is not enough
+  (here the child's profile is an administrator with a rating limit, and asking
+  as her hid every grown-up title). ``pick_user`` chooses accordingly.
 * Episodes come from ``/Shows/{id}/Episodes?season=N`` and are matched on the
   season and episode number (which jf-resolve wrote into the file name itself).
 
@@ -28,6 +30,26 @@ import httpx
 from .log_service import log_service
 
 TIMEOUT_SECONDS = 30.0
+
+
+def pick_user(users) -> Optional[str]:
+    """Id of a user who can see the whole library: all folders, no rating
+    limit, no blocked tags. Administrators first. None if nobody qualifies -
+    better no answer than a partial one."""
+
+    def unrestricted(user) -> bool:
+        policy = user.get("Policy") or {}
+        return (
+            not user.get("Policy", {}).get("IsDisabled")
+            and policy.get("EnableAllFolders", True)
+            and policy.get("MaxParentalRating") is None
+            and not policy.get("BlockUnratedItems")
+            and not policy.get("BlockedTags")
+        )
+
+    able = [u for u in users if isinstance(u, dict) and u.get("Id") and unrestricted(u)]
+    able.sort(key=lambda u: not (u.get("Policy") or {}).get("IsAdministrator"))
+    return able[0]["Id"] if able else None
 
 
 class JellyfinLookup:
@@ -75,9 +97,12 @@ class JellyfinLookup:
         users = await self._get("/Users", {})
         if not isinstance(users, list) or not users:
             return False
-        admins = [u for u in users if (u.get("Policy") or {}).get("IsAdministrator")]
-        self._user_id = (admins or users)[0].get("Id")
+        self._user_id = pick_user(users)
         if not self._user_id:
+            log_service.warning(
+                "Jellyfin lookup: no user without parental limits to list the "
+                "library as; themed titles cannot be matched"
+            )
             return False
         data = await self._get(
             "/Items",
