@@ -1,11 +1,13 @@
 """Background scheduler for automated tasks"""
 
 import asyncio
+import time
 from datetime import datetime
 from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import AsyncSessionLocal
@@ -13,6 +15,7 @@ from .library_service import LibraryService
 from .log_service import log_service
 from .populate_service import PopulateService
 from .settings_manager import SettingsManager
+from .theme_service import ThemeService
 from .tmdb_service import TMDBService
 
 
@@ -22,6 +25,7 @@ class SchedulerService:
     def __init__(self):
         self.scheduler = AsyncIOScheduler()
         self.is_running = False
+        self._last_theme_add = 0.0  # monotonic time of the last themed-rows add
 
     async def start(self):
         """Start the scheduler"""
@@ -69,6 +73,9 @@ class SchedulerService:
 
                 # Configure series update job
                 await self._configure_series_update_job(settings)
+
+                # Themed rows: Jellyfin ids + slow drip of missing titles
+                self._configure_theme_job()
         except Exception as e:
             # On first run, database might not exist yet - just skip configuration
             log_service.info(
@@ -146,6 +153,61 @@ class SchedulerService:
             log_service.info(f"Series update scheduled: {frequency}")
         else:
             log_service.error(f"Invalid series update frequency: {frequency}")
+
+    THEME_TICK_MINUTES = 5
+
+    def _configure_theme_job(self):
+        """Themed rows housekeeping, every few minutes. Always scheduled; it
+        does nothing until a catalogue exists. Adding titles is governed by the
+        settings read inside the run (theme_add_enabled, theme_add_batch,
+        theme_add_interval_minutes), so they take effect without a restart."""
+        self.scheduler.add_job(
+            self._run_theme_tick,
+            trigger=IntervalTrigger(minutes=self.THEME_TICK_MINUTES),
+            id="theme_tick",
+            name="Themed rows: Jellyfin ids and slow adds",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=240,
+        )
+
+    async def _run_theme_tick(self):
+        """1. Ask Jellyfin which themed titles it has now (read-only).
+        2. Add a FEW missing titles through the normal add path, then wait:
+           theme_add_batch titles (default 2) no more often than every
+           theme_add_interval_minutes (default 10), so Jellyfin is never flooded.
+        Never removes anything and never asks for a library scan."""
+        async with AsyncSessionLocal() as db:
+            try:
+                settings = SettingsManager(db)
+                await settings.load_cache()
+                themes = ThemeService(db, settings=settings)
+                if await themes._current() is None:
+                    return
+                await themes.reconcile()
+
+                if not await settings.get("theme_add_enabled", True):
+                    return
+                interval = float(await settings.get("theme_add_interval_minutes", 10))
+                if time.monotonic() - self._last_theme_add < interval * 60 - 5:
+                    return
+                if not await themes.pending_adds():
+                    return
+                tmdb_key = await settings.get("tmdb_api_key")
+                if not tmdb_key:
+                    return
+                batch = int(await settings.get("theme_add_batch", 2))
+                tmdb = TMDBService(tmdb_key)
+                try:
+                    library = LibraryService(db, tmdb, settings)
+                    self._last_theme_add = time.monotonic()
+                    done = await themes.add_missing(library, batch)
+                    log_service.info(f"Themed rows: add batch {done}")
+                finally:
+                    await tmdb.close()
+            except Exception as e:
+                log_service.error(f"Themed rows tick failed: {e!r}")
 
     def _get_cron_trigger(self, frequency: str) -> Optional[CronTrigger]:
         """Convert frequency string to cron trigger"""

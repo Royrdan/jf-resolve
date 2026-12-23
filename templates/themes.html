@@ -1,0 +1,236 @@
+{% extends "base.html" %} {% block title %}Themed Rows - JF-Resolve{% endblock %}
+{% block content %}
+<script>
+    if (!window.isAuthenticated()) {
+        window.location.href = "/login";
+    }
+</script>
+<div x-data="themesPage()">
+    <div class="flex flex-wrap justify-between items-center gap-2 mb-2">
+        <h1 class="text-3xl font-bold">Themed Rows</h1>
+        <div class="flex gap-2">
+            <button @click="refresh()" class="btn btn-sm btn-ghost" :disabled="busy">
+                Check Jellyfin again
+            </button>
+            <button
+                @click="undo()"
+                class="btn btn-sm btn-warning"
+                x-show="data.has_previous"
+                :disabled="busy"
+            >
+                Go back to the previous set
+            </button>
+        </div>
+    </div>
+    <p class="text-sm opacity-70 mb-4">
+        The rows shown on the TV. Today is
+        <span x-text="data.today"></span> (Brisbane). Switching a row off or
+        taking a title out only changes the row &mdash; nothing is ever removed
+        from the library.
+        <template x-if="data.catalogue">
+            <span>
+                This set was loaded
+                <span x-text="when(data.catalogue.created_at)"></span>.
+            </span>
+        </template>
+    </p>
+
+    <div class="alert alert-error mb-4" x-show="error" x-text="error"></div>
+
+    <div class="tabs tabs-boxed mb-4">
+        <a class="tab" :class="audience === 'kids' ? 'tab-active' : ''" @click="audience = 'kids'">
+            Kids (<span x-text="rowsFor('kids').length"></span>)
+        </a>
+        <a class="tab" :class="audience === 'adults' ? 'tab-active' : ''" @click="audience = 'adults'">
+            Adults (<span x-text="rowsFor('adults').length"></span>)
+        </a>
+    </div>
+
+    <div x-show="loaded && rowsFor(audience).length === 0" class="text-center opacity-60 py-10">
+        No rows for this audience yet.
+    </div>
+
+    <template x-for="row in rowsFor(audience)" :key="row.row_id">
+        <div class="card bg-base-100 shadow-xl mb-4" :class="row.enabled ? '' : 'opacity-60'">
+            <div class="card-body p-4">
+                <div class="flex flex-wrap justify-between items-start gap-2">
+                    <div>
+                        <h2 class="card-title">
+                            <span x-text="row.title"></span>
+                            <span class="badge badge-success" x-show="row.active_today">showing today</span>
+                            <span class="badge" x-show="row.enabled && !row.active_today">not in its dates</span>
+                            <span class="badge badge-neutral" x-show="!row.enabled">switched off</span>
+                        </h2>
+                        <p class="text-sm opacity-70">
+                            <span x-text="row.reason"></span>
+                            &middot; <span x-text="row.starts"></span> to <span x-text="row.ends"></span>
+                            &middot; <span x-text="readyCount(row)"></span> of
+                            <span x-text="liveItems(row).length"></span> ready to watch
+                        </p>
+                    </div>
+                    <label class="label cursor-pointer gap-2">
+                        <span class="label-text">On</span>
+                        <input
+                            type="checkbox"
+                            class="toggle toggle-primary"
+                            :checked="row.enabled"
+                            @change="setRow(row, $event.target.checked)"
+                        />
+                    </label>
+                </div>
+
+                <div class="overflow-x-auto">
+                    <table class="table table-sm">
+                        <tbody>
+                            <template x-for="item in row.items" :key="item.item_id">
+                                <tr :class="item.removed ? 'opacity-40 line-through' : ''">
+                                    <td>
+                                        <span x-text="item.title"></span>
+                                        <span class="opacity-60" x-show="item.year && item.type !== 'episode'" x-text="`(${item.year})`"></span>
+                                        <span x-show="item.type === 'episode'" class="opacity-80"
+                                              x-text="`— ${item.episode_title} (season ${item.season}, episode ${item.episode})`"></span>
+                                    </td>
+                                    <td class="whitespace-nowrap">
+                                        <span class="badge badge-sm" x-text="kind(item)"></span>
+                                    </td>
+                                    <td class="whitespace-nowrap">
+                                        <span class="badge badge-sm" :class="statusClass(item)" x-text="status(item)" :title="item.add_error || ''"></span>
+                                    </td>
+                                    <td class="text-right whitespace-nowrap">
+                                        <button class="btn btn-xs btn-ghost" x-show="!item.removed" @click="setItem(item, true)">
+                                            Take out
+                                        </button>
+                                        <button class="btn btn-xs btn-ghost" x-show="item.removed" @click="setItem(item, false)">
+                                            Put back
+                                        </button>
+                                    </td>
+                                </tr>
+                            </template>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </template>
+
+    <template x-if="data.report && data.report.totals">
+        <div class="collapse collapse-arrow bg-base-100 shadow-xl mb-4">
+            <input type="checkbox" />
+            <div class="collapse-title font-medium">
+                What the checks dropped when this set was loaded
+                (<span x-text="data.report.totals.dropped"></span>)
+            </div>
+            <div class="collapse-content">
+                <template x-for="line in droppedLines()" :key="line">
+                    <div class="text-sm" x-text="line"></div>
+                </template>
+            </div>
+        </div>
+    </template>
+</div>
+
+<script>
+    function themesPage() {
+        return {
+            data: { rows: [], today: "", has_previous: false, catalogue: null, report: null },
+            audience: "kids",
+            loaded: false,
+            busy: false,
+            error: "",
+
+            async init() {
+                await this.load();
+            },
+
+            async load() {
+                try {
+                    const response = await fetch("/api/themes/overview");
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    this.data = await response.json();
+                    this.error = "";
+                } catch (e) {
+                    this.error = `Could not load the rows: ${e.message}`;
+                }
+                this.loaded = true;
+            },
+
+            rowsFor(audience) {
+                return this.data.rows.filter((r) => r.audience === audience);
+            },
+            liveItems(row) {
+                return row.items.filter((i) => !i.removed);
+            },
+            readyCount(row) {
+                return this.liveItems(row).filter((i) => i.ready).length;
+            },
+            kind(item) {
+                return { movie: "film", series: "show", episode: "episode" }[item.type] || item.type;
+            },
+            status(item) {
+                if (item.removed) return "taken out";
+                if (item.ready) return "ready";
+                if (item.add_state === "failed") return "could not be added";
+                if (item.in_library) return "added, waiting for Jellyfin";
+                return "waiting to be added";
+            },
+            statusClass(item) {
+                if (item.removed) return "badge-ghost";
+                if (item.ready) return "badge-success";
+                if (item.add_state === "failed") return "badge-error";
+                return "badge-warning";
+            },
+            when(seconds) {
+                return new Date(seconds * 1000).toLocaleString();
+            },
+            droppedLines() {
+                const lines = [];
+                const audiences = (this.data.report && this.data.report.audiences) || {};
+                for (const [audience, rep] of Object.entries(audiences)) {
+                    const groups = [...(rep.rows || []), ...(rep.dropped_rows || [])];
+                    for (const row of groups) {
+                        if (row.reason) lines.push(`${audience} — row "${row.title}": ${row.reason}`);
+                        for (const d of row.dropped || []) {
+                            const name = d.episode_title ? `${d.title} — ${d.episode_title}` : d.title;
+                            lines.push(`${audience} — ${row.title}: ${name}: ${d.reason}`);
+                        }
+                    }
+                }
+                return lines;
+            },
+
+            async post(url, body) {
+                this.busy = true;
+                try {
+                    const response = await fetch(url, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(body || {}),
+                    });
+                    if (!response.ok) {
+                        const detail = await response.json().catch(() => ({}));
+                        throw new Error(detail.detail || `HTTP ${response.status}`);
+                    }
+                    this.error = "";
+                } catch (e) {
+                    this.error = e.message;
+                }
+                this.busy = false;
+                await this.load();
+            },
+            async setRow(row, enabled) {
+                await this.post(`/api/themes/rows/${row.row_id}/enabled`, { enabled });
+            },
+            async setItem(item, removed) {
+                await this.post(`/api/themes/items/${item.item_id}/removed`, { removed });
+            },
+            async refresh() {
+                await this.post("/api/themes/refresh");
+            },
+            async undo() {
+                if (!confirm("Go back to the set of rows that was in place before this one?")) return;
+                await this.post("/api/themes/undo");
+            },
+        };
+    }
+</script>
+{% endblock %}

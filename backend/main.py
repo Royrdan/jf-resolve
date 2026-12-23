@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .api import auth, discover, library, search, segments, stream, system
+from .api import auth, discover, library, search, segments, stream, system, themes
 from .api import settings as settings_api
 from .api.auth import get_current_user, get_current_user_optional
 from .config import settings
@@ -76,6 +76,7 @@ app.include_router(segments.router)
 app.include_router(settings_api.router)
 app.include_router(stream.router)
 app.include_router(system.router)
+app.include_router(themes.router)
 
 
 # Template routes
@@ -136,6 +137,12 @@ async def search_page(request: Request):
 async def library_page(request: Request):
     """Library management page"""
     return templates.TemplateResponse("library.html", {"request": request})
+
+
+@app.get("/themes", response_class=HTMLResponse)
+async def themes_page(request: Request):
+    """Themed rows page"""
+    return templates.TemplateResponse("themes.html", {"request": request})
 
 
 @app.get("/settings", response_class=HTMLResponse)
