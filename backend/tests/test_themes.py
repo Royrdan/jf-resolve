@@ -559,3 +559,74 @@ async def test_a_title_that_keeps_failing_to_add_is_given_up_on(db):
     assert states["Klaus"] == "failed"
     await svc.add_missing(library, 1)
     assert library.added == [("movie", 51052, "themes")]
+
+
+# ------------------------------------------------------- Jellyfin id lookup
+
+
+async def test_jellyfin_lookup_asks_as_an_admin_user_and_matches_folder_then_id():
+    """Asked with the key alone Jellyfin answers from an incomplete list (newly
+    added titles are missing), so the listing must carry an administrator's
+    userId. Titles match on the folder jf-resolve made, then on the film
+    database id; episodes on season + episode number."""
+    import httpx
+
+    from backend.services.jellyfin_lookup import JellyfinLookup
+
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, dict(request.url.params)))
+        assert request.headers["X-Emby-Token"] == "k"
+        if request.url.path == "/Users":
+            return httpx.Response(200, json=[
+                {"Id": "kid", "Policy": {"IsAdministrator": False}},
+                {"Id": "boss", "Policy": {"IsAdministrator": True}},
+            ])
+        if request.url.path == "/Items":
+            return httpx.Response(200, json={"Items": [
+                {"Id": "m1", "Type": "Movie", "ProviderIds": {"Tmdb": "51052"},
+                 "Path": "/lib/movies/Arthur Christmas (2011)/Arthur Christmas (2011) - auto.strm"},
+                {"Id": "m2-other-copy", "Type": "Movie", "ProviderIds": {"Tmdb": "562"},
+                 "Path": "/elsewhere/Die Hard/Die Hard.mkv"},
+                {"Id": "m2", "Type": "Movie", "ProviderIds": {"Tmdb": "562"},
+                 "Path": "/lib/movies/Die Hard (1988)/Die Hard (1988) - auto.strm"},
+                {"Id": "s1", "Type": "Series", "ProviderIds": {"Tmdb": "82728"},
+                 "Path": "/lib/shows/Bluey (2018)"},
+            ]})
+        if request.url.path == "/Shows/s1/Episodes":
+            return httpx.Response(200, json={"Items": [
+                {"Id": "special", "ParentIndexNumber": 0, "IndexNumber": 51},
+                {"Id": "e51", "ParentIndexNumber": 2, "IndexNumber": 51},
+                {"Id": "e52", "ParentIndexNumber": 2, "IndexNumber": 52},
+            ]})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    lookup = JellyfinLookup("http://jf/", "k", client=client)
+    assert await lookup.load() is True
+    items_call = next(p for path, p in seen if path == "/Items")
+    assert items_call["userId"] == "boss"
+
+    assert await lookup.title_id("movie", 51052) == "m1"
+    # Two Jellyfin entries share Die Hard's id: the folder decides.
+    assert await lookup.title_id("movie", 562, "/lib/movies/Die Hard (1988)") == "m2"
+    assert await lookup.title_id("tv", 82728, "/lib/shows/Bluey (2018)/") == "s1"
+    assert await lookup.title_id("movie", 82728) is None   # a show is not a film
+    assert await lookup.title_id("movie", 999) is None
+    assert await lookup.episode_id("s1", 2, 51) == "e51"   # not the special
+    assert await lookup.episode_id("s1", 2, 99) is None
+    assert len([1 for path, _ in seen if path == "/Items"]) == 1  # listed once
+    await client.aclose()
+
+
+async def test_jellyfin_lookup_reports_failure_instead_of_an_empty_library():
+    import httpx
+
+    from backend.services.jellyfin_lookup import JellyfinLookup
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    lookup = JellyfinLookup("http://jf", "k", client=client)
+    assert await lookup.load() is False
+    assert await lookup.title_id("movie", 51052) is None
+    await client.aclose()

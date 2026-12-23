@@ -26,6 +26,7 @@ class SchedulerService:
         self.scheduler = AsyncIOScheduler()
         self.is_running = False
         self._last_theme_add = 0.0  # monotonic time of the last themed-rows add
+        self._last_theme_ids = 0.0  # monotonic time of the last Jellyfin id pass
 
     async def start(self):
         """Start the scheduler"""
@@ -173,7 +174,8 @@ class SchedulerService:
         )
 
     async def _run_theme_tick(self):
-        """1. Ask Jellyfin which themed titles it has now (read-only).
+        """1. Ask Jellyfin which themed titles it has now (read-only), while any
+           is still waiting for its id.
         2. Add a FEW missing titles through the normal add path, then wait:
            theme_add_batch titles (default 2) no more often than every
            theme_add_interval_minutes (default 10), so Jellyfin is never flooded.
@@ -185,7 +187,15 @@ class SchedulerService:
                 themes = ThemeService(db, settings=settings)
                 if await themes._current() is None:
                     return
-                await themes.reconcile()
+                # The Jellyfin listing costs it ~3.4 s, so only ask while a
+                # title is still waiting for its id, plus a full re-check a few
+                # times a day in case something was renamed or removed there.
+                if (
+                    await themes.needs_ids()
+                    or time.monotonic() - self._last_theme_ids > 6 * 3600
+                ):
+                    await themes.reconcile()
+                    self._last_theme_ids = time.monotonic()
 
                 if not await settings.get("theme_add_enabled", True):
                     return

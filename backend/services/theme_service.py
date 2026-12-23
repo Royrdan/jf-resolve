@@ -871,6 +871,10 @@ class ThemeService:
                 await lookup.close()
         return counts
 
+    async def needs_ids(self) -> bool:
+        """Is any title in the current catalogue still without a Jellyfin id?"""
+        return any(not i.jellyfin_id for _, i in await self._current_items())
+
     async def pending_adds(self) -> List[ThemeItem]:
         """Titles that are in a row but not in the library yet, in the order
         they should go in: one from each row in turn, so every row fills up

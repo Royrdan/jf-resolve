@@ -5,8 +5,13 @@ Uses the existing ``jellyfin_server_url`` / ``jellyfin_api_key`` settings.
 Measured on the live server (Jellyfin 10.11.11, 23 Dec 2026):
 * Jellyfin has no working "find by film database id" filter — the
   ``AnyProviderIdEquals`` parameter is silently ignored and returns everything.
-* One call listing every film and show with its folder and ids takes ~0.3 s for
-  ~3,900 titles, so we fetch that list once per pass and look titles up in it.
+* One call listing every film and show with its folder and ids is the way in,
+  BUT it must be asked on behalf of a user (``userId=``). Asked with the key
+  alone it answers fast (0.3 s) from an incomplete list: 3,902 titles against
+  the real 3,964, and every title added since the ingest add-on went in was
+  missing - The Snowman, added by this feature, never showed up in it. With a
+  user it is complete and takes ~3.4 s, so callers should not run it needlessly.
+  An administrator is used so parental limits cannot hide anything.
 * Episodes come from ``/Shows/{id}/Episodes?season=N`` and are matched on the
   season and episode number (which jf-resolve wrote into the file name itself).
 
@@ -35,6 +40,7 @@ class JellyfinLookup:
         self._by_tmdb: Dict[tuple, str] = {}
         self._ids: set = set()
         self._episodes: Dict[tuple, Dict[int, str]] = {}
+        self._user_id: Optional[str] = None
         self.ok = False  # True once the title list was fetched this pass
 
     @classmethod
@@ -45,7 +51,7 @@ class JellyfinLookup:
             return None
         return cls(url, key)
 
-    async def _get(self, path: str, params: Dict) -> Optional[Dict]:
+    async def _get(self, path: str, params: Dict):
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=TIMEOUT_SECONDS)
         try:
@@ -66,9 +72,17 @@ class JellyfinLookup:
         if self._by_path is not None:
             return self.ok
         self._by_path = {}
+        users = await self._get("/Users", {})
+        if not isinstance(users, list) or not users:
+            return False
+        admins = [u for u in users if (u.get("Policy") or {}).get("IsAdministrator")]
+        self._user_id = (admins or users)[0].get("Id")
+        if not self._user_id:
+            return False
         data = await self._get(
             "/Items",
             {
+                "userId": self._user_id,
                 "Recursive": "true",
                 "IncludeItemTypes": "Movie,Series",
                 "Fields": "ProviderIds,Path",
@@ -116,7 +130,10 @@ class JellyfinLookup:
         key = (series_id, int(season))
         if key not in self._episodes:
             data = await self._get(
-                f"/Shows/{series_id}/Episodes", {"season": int(season)}
+                f"/Shows/{series_id}/Episodes",
+                {"season": int(season), "userId": self._user_id}
+                if self._user_id
+                else {"season": int(season)},
             )
             found: Dict[int, str] = {}
             for ep in (data or {}).get("Items", []):
