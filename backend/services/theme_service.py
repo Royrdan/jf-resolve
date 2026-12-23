@@ -21,6 +21,7 @@ a few at a time (see add_missing).
 import asyncio
 import datetime
 import json
+import re
 import time
 from typing import Dict, List, Optional
 
@@ -42,6 +43,14 @@ COPY_OUTAGE_SHARE = 0.5
 COPY_OUTAGE_MIN_ITEMS = 8
 UNCACHED_MIN_SEEDERS = 3
 MAX_IDS_LOST_PER_PASS = 2
+
+
+# Camera recordings the resolver's own pattern does not catch because the tag
+# is glued to another word ("HDCAMRip", "HD-CAM", "HDTSRip").
+_CINEMA_COPY = re.compile(
+    r"cam[\s._-]*rip|hd[\s._-]*cam|hq[\s._-]*cam|hd[\s._-]*ts(?:rip)?\b|tele[\s._-]*sync",
+    re.IGNORECASE,
+)
 
 
 class DraftError(ValueError):
@@ -154,7 +163,11 @@ class CopyChecker:
             matched = StremioService.filter_streams_by_metadata(
                 streams, title, season=season, episode=episode
             )
-        usable = [s for s in matched if StremioService.detect_quality(s) != "cam"]
+        usable = [
+            s for s in matched
+            if StremioService.detect_quality(s) != "cam"
+            and not _CINEMA_COPY.search(StremioService._stream_text(s))
+        ]
         if not usable:
             return "none", (
                 "only cinema camera recordings found" if matched else "no copy of this title found"
@@ -508,6 +521,20 @@ class ThemeService:
             ),
         }
 
+        today = checks.brisbane_today()
+        if item_type == "movie":
+            try:
+                releases = await self.tmdb.get_release_dates(found_id)
+            except Exception:
+                releases = None  # could not ask: not held against the film
+            problem = checks.home_release_problem(found.get("release_date"), releases, today)
+            if problem:
+                return {"ok": False, "reason": problem}
+        elif item_type == "series":
+            first = checks.parse_date(found.get("first_air_date"))
+            if first is None or first > today:
+                return {"ok": False, "reason": "show has not started yet"}
+
         season = episode = None
         if item_type == "episode":
             wanted = str(raw.get("episode_title") or "").strip()
@@ -533,6 +560,9 @@ class ThemeService:
                     }
                 return {"ok": False, "reason": f"no episode named {wanted!r} in this show"}
             season, episode = match["season_number"], match["episode_number"]
+            aired = checks.parse_date(match.get("air_date"))
+            if aired is not None and aired > today:
+                return {"ok": False, "reason": f"episode has not aired yet (due {aired.isoformat()})"}
             if hint != (season, episode) and hint != (None, None):
                 notes.append(
                     f"numbers corrected S{hint[0]}E{hint[1]} -> S{season}E{episode}"

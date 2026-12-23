@@ -217,6 +217,42 @@ def kids_age_problem(item: Dict) -> Optional[str]:
     return None
 
 
+# The film database's release kinds: 1 premiere, 2 limited cinema, 3 cinema,
+# 4 digital, 5 disc, 6 television.
+HOME_RELEASE_TYPES = (4, 5, 6)
+RECENT_FILM_DAYS = 150
+
+
+def home_release_problem(
+    release_date, release_dates: Optional[Dict], today: datetime.date
+) -> Optional[str]:
+    """Why a film cannot be watched at home yet, or None.
+
+    A copy being listed is not proof: a film in cinemas has camera recordings
+    and fakes labelled as proper releases (measured: Avengers: Doomsday, out 16
+    Dec 2026, had "1080p AMZN WEB-DL" copies on 23 Dec). So for a film first
+    released within the last RECENT_FILM_DAYS days the film database must show
+    a digital, disc or television release dated today or earlier. Older films
+    are not asked (their records often lack those entries).
+
+    ``release_dates`` is the film database's release_dates payload; None means
+    it could not be fetched, which is not held against the film.
+    """
+    first = parse_date(release_date)
+    if first is None:
+        return "no release date in the film database"
+    if first > today:
+        return f"not released yet (due {first.isoformat()})"
+    if (today - first).days > RECENT_FILM_DAYS or release_dates is None:
+        return None
+    for country in release_dates.get("results") or []:
+        for release in country.get("release_dates") or []:
+            when = parse_date(release.get("release_date"))
+            if release.get("type") in HOME_RELEASE_TYPES and when and when <= today:
+                return None
+    return "still only in cinemas (no home release in the film database yet)"
+
+
 def item_key(item_type: str, tmdb_id, season=None, episode=None) -> tuple:
     """Identity of a title inside a row (for de-duplicating and carrying over)."""
     if item_type == "episode":

@@ -125,6 +125,10 @@ class TMDBService:
         """Get season details with episodes"""
         return await self._request(f"tv/{tmdb_id}/season/{season_number}")
 
+    async def get_release_dates(self, tmdb_id: int) -> Dict:
+        """Every release of a movie by country and kind (cinema, digital, disc...)"""
+        return await self._request(f"movie/{tmdb_id}/release_dates")
+
     async def get_external_ids(self, tmdb_id: int, media_type: str) -> Dict:
         """Get external IDs (IMDB, etc.) for a TMDB ID"""
         return await self._request(f"{media_type}/{tmdb_id}/external_ids")

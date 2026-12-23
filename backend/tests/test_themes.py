@@ -150,7 +150,14 @@ MOVIES = {
     51052: {"id": 51052, "title": "Arthur Christmas", "release_date": "2011-11-10"},
     508965: {"id": 508965, "title": "Klaus", "release_date": "2019-11-08"},
     562: {"id": 562, "title": "Die Hard", "release_date": "1988-07-15"},
-    900001: {"id": 900001, "title": "Still In Cinemas", "release_date": "2026-12-20"},
+    900001: {"id": 900001, "title": "Still In Cinemas", "release_date": "2020-12-20"},
+    900002: {"id": 900002, "title": "Big Cinema Film", "release_date": "2026-12-16"},
+    900003: {"id": 900003, "title": "Next Year's Film", "release_date": "2031-01-01"},
+}
+# Film database release kinds: 3 = cinema, 4 = digital.
+RELEASES = {
+    900002: {"results": [{"iso_3166_1": "US", "release_dates": [
+        {"type": 3, "release_date": "2026-12-16T00:00:00.000Z"}]}]},
 }
 SHOWS = {
     82728: {
@@ -200,6 +207,9 @@ class FakeTMDB:
 
     async def get_imdb_id(self, tmdb_id, media_type):
         return f"tt{tmdb_id}"
+
+    async def get_release_dates(self, tmdb_id):
+        return RELEASES.get(tmdb_id, {"results": []})
 
 
 class FakeCopies:
@@ -316,7 +326,7 @@ async def test_draft_keeps_good_titles_and_says_why_others_were_dropped(db):
         movie("A Film That Does Not Exist", 2026),
         movie("Klaus", 2019, age=8),                 # too old for the kids set
         {"type": "movie", "title": "Die Hard"},      # no age at all
-        movie("Still In Cinemas", 2026),             # real, but nothing to play
+        movie("Still In Cinemas", 2020),             # real, but nothing to play
         episode("Bluey", "Christmas Swim", 3, 26),   # wrong numbers
         episode("Bluey", "An Episode Nobody Made", 2, 51),
         episode("Bluey", "The Sign (Extended)"),     # only on the specials shelf
@@ -495,7 +505,7 @@ async def test_copy_sources_being_down_does_not_wipe_the_catalogue(db):
     await svc.submit_draft(draft(kids=[movie("Arthur Christmas", 2011)]))
     down = service(db, missing={"*"})
     items = [movie("Arthur Christmas", 2011), movie("Klaus", 2019), movie("Die Hard", 1988),
-             movie("Still In Cinemas", 2026)] + [episode("Bluey", n) for n in
+             movie("Still In Cinemas", 2020)] + [episode("Bluey", n) for n in
              ("Christmas Swim", "Verandah Santa", "Easter")]
     items.append({"type": "series", "title": "Bluey", "min_age": 4})
     report = await down.submit_draft(draft(kids=items))
@@ -676,3 +686,53 @@ async def test_a_listing_that_would_blank_many_ids_is_not_believed(db):
     finally:
         for n in range(12):
             del MOVIES[710000 + n]
+
+
+def test_home_release_rule():
+    d = datetime.date
+    cinema = {"results": [{"release_dates": [{"type": 3, "release_date": "2026-12-16T00:00:00.000Z"}]}]}
+    digital_later = {"results": [{"release_dates": [
+        {"type": 3, "release_date": "2026-12-16"}, {"type": 4, "release_date": "2027-02-01"}]}]}
+    digital = {"results": [{"release_dates": [{"type": 3, "release_date": "2026-10-01"}]},
+                           {"release_dates": [{"type": 4, "release_date": "2026-12-01"}]}]}
+    today = d(2026, 12, 23)
+    assert "only in cinemas" in checks.home_release_problem("2026-12-16", cinema, today)
+    assert "only in cinemas" in checks.home_release_problem("2026-12-16", digital_later, today)
+    assert checks.home_release_problem("2026-10-01", digital, today) is None
+    assert checks.home_release_problem("2026-12-16", digital_later, d(2027, 2, 1)) is None
+    # An old film is not asked for a home release entry.
+    assert checks.home_release_problem("1946-12-20", {"results": []}, today) is None
+    # Not out at all yet.
+    assert "not released yet" in checks.home_release_problem("2027-03-01", cinema, today)
+    assert checks.home_release_problem(None, cinema, today) is not None
+    # The film database could not be asked: not held against the film.
+    assert checks.home_release_problem("2026-12-16", None, today) is None
+
+
+async def test_a_film_still_in_cinemas_is_dropped_even_when_copies_are_listed(db):
+    """Measured 23 Dec 2026: Avengers: Doomsday (out 16 Dec) passed the copy
+    check on camera recordings and fakes labelled as proper releases."""
+    svc = service(db)  # the fake copy source says everything has a copy
+    report = await svc.submit_draft(draft(adults=[
+        {"type": "movie", "title": "Die Hard"},
+        {"type": "movie", "title": "Big Cinema Film", "year": 2026},
+        {"type": "movie", "title": "Next Year's Film"},
+    ]))
+    why = reasons(report, "adults")
+    assert "only in cinemas" in why["Big Cinema Film"]
+    assert "not released yet" in why["Next Year's Film"]
+    assert [k["title"] for k in report["audiences"]["adults"]["rows"][0]["kept"]] == ["Die Hard"]
+    # Neither was even asked about copies.
+    assert [a[1] for a in svc.copy_checker.asked] == ["Die Hard"]
+
+
+def test_camera_recordings_with_glued_tags_are_recognised():
+    from backend.services.theme_service import _CINEMA_COPY
+
+    for name in ("Avengers Doomsday (2026) 1080p HDCAMRip - x264 - 2.6GB.mkv",
+                 "Film.2026.HD-CAM.x264", "Film 2026 CAMRip", "Film.2026.HDTSRip.x264",
+                 "Film 2026 HQCAM", "Film.2026.TELESYNC.x264"):
+        assert _CINEMA_COPY.search(name), name
+    for name in ("Avengers.Doomsday.2026.1080p.WEB.h264-GRP", "Cameron.Diaz.Film.1080p.BluRay",
+                 "Camp.Rock.2008.1080p.WEB-DL", "The.Holdovers.2023.1080p.AMZN.WEB-DL.DDP5.1"):
+        assert not _CINEMA_COPY.search(name), name
