@@ -63,8 +63,16 @@ class CopyChecker:
       unverified  nothing is configured to check against - kept, flagged
     """
 
+    # StremThru answers in well under a second when healthy and takes its full
+    # 15 s timeout when it is not. After this many slow empty answers in a row it
+    # is left out for the rest of the draft, so a 240-title draft does not spend
+    # an hour waiting on it (the Stremio manifest still answers).
+    STREMTHRU_SLOW_SECONDS = 10.0
+    STREMTHRU_GIVE_UP_AFTER = 3
+
     def __init__(self, settings):
         self.settings = settings
+        self._stremthru_slow = 0
 
     async def _candidates(self, media_type, imdb_id, title, season, episode) -> List[Dict]:
         from .stremio_service import StremioService
@@ -73,14 +81,25 @@ class CopyChecker:
         streams: List[Dict] = []
         if await self.settings.get("stremthru_enabled", False):
             url = await self.settings.get("stremthru_url", "")
-            if url:
+            if url and self._stremthru_slow < self.STREMTHRU_GIVE_UP_AFTER:
                 st = StremThruService(url)
+                started = time.monotonic()
                 if media_type == "movie":
                     streams = await st.get_movie_streams(imdb_id, title=title)
                 else:
                     streams = await st.get_episode_streams(
                         imdb_id, season, episode, title=title
                     )
+                slow = time.monotonic() - started >= self.STREMTHRU_SLOW_SECONDS
+                if not streams and slow:
+                    self._stremthru_slow += 1
+                    if self._stremthru_slow == self.STREMTHRU_GIVE_UP_AFTER:
+                        log_service.warning(
+                            "Themes: StremThru is not answering; using the Stremio "
+                            "manifest alone for the rest of this draft"
+                        )
+                elif streams:
+                    self._stremthru_slow = 0
         if not streams and imdb_id:
             manifests = await self.settings.get("stremio_manifest_urls") or []
             if isinstance(manifests, str):
@@ -466,9 +485,8 @@ class ThemeService:
             if problem:
                 return {"ok": False, "reason": f"kids age check: {problem}"}
 
-        found = await self._find_title(
-            item_type, title, None if item_type == "episode" else year, tmdb_id
-        )
+        # For an episode, title/year/tmdb_id describe the SHOW.
+        found = await self._find_title(item_type, title, year, tmdb_id)
         if not found:
             what = "film" if item_type == "movie" else "show"
             return {"ok": False, "reason": f"{what} not found in the film database"}
