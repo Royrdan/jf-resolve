@@ -1,6 +1,7 @@
 """Service for auto-populating library and updating series"""
 
 import asyncio
+from datetime import timedelta
 from itertools import zip_longest
 from typing import Dict, List, Optional
 
@@ -8,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.library_item import LibraryItem
+from . import release_times
 from .library_service import LibraryService
 from .log_service import log_service
 from .settings_manager import SettingsManager
@@ -190,9 +192,11 @@ class PopulateService:
         if not first:
             return False
         buffer_days = await self.settings.get("release_buffer_days", 0)
-        return LibraryService._episode_released(
-            {"air_date": first}, True, buffer_days
-        )
+        aired = release_times.parse_date(first)
+        if aired is None:
+            return True
+        moment = release_times.usual_time(aired, details.get("networks"))
+        return moment + timedelta(days=int(buffer_days or 0)) <= release_times.utcnow()
 
     async def _collect_provider_items(
         self, kids: bool, budget: int, excluded_ids: List[int]

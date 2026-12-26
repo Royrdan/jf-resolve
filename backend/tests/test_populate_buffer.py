@@ -79,7 +79,7 @@ def test_skips_show_whose_first_episode_is_inside_buffer():
 
 
 def test_buffer_edge_day_is_added():
-    assert _run({1: _days_ago(7)}) == [1]
+    assert _run({1: _days_ago(9), 2: _days_ago(6)}) == [1]
 
 
 def test_filter_off_adds_everything():

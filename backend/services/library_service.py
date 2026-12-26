@@ -15,6 +15,7 @@ from ..models.library_item import LibraryItem
 from .anthology_resolver import AnthologyResolver
 from .jellyfin_ingest import JellyfinIngest
 from .log_service import log_service
+from .release_times import ReleaseClock
 from .settings_manager import SettingsManager
 from .stremio_service import StremioService
 from .tmdb_service import TMDBService
@@ -414,40 +415,6 @@ class LibraryService:
             f"Created STRM files for movie: {item.title} with qualities: {qualities}"
         )
 
-    @staticmethod
-    def _episode_released(
-        episode: Dict, released_only: bool, buffer_days: int = 0
-    ) -> bool:
-        """
-        Decide whether an episode should get STRM files.
-
-        When released_only is on, an episode is kept only if its air_date is on
-        or before (today - buffer_days); episodes dated later are skipped as
-        unreleased. The buffer (settings.release_buffer_days) lets an episode
-        wait a few days after airing so debrid caches can fill before it shows
-        up. Episodes with no air_date at all are kept: TMDB normally only lists
-        dated, aired episodes, so withholding undated ones risks hiding real
-        content. The filter therefore only removes episodes we can positively
-        confirm haven't reached the cutoff yet.
-        """
-        if not released_only:
-            return True
-        import datetime
-
-        air_date = episode.get("air_date")
-        if not air_date:
-            return True
-        try:
-            aired = datetime.date.fromisoformat(air_date)
-        except (ValueError, TypeError):
-            return True
-        try:
-            buffer = max(0, int(buffer_days or 0))
-        except (ValueError, TypeError):
-            buffer = 0
-        cutoff = datetime.date.today() - datetime.timedelta(days=buffer)
-        return aired <= cutoff
-
     async def _create_tv_strms(
         self, item: LibraryItem, details: Dict, qualities: List[str]
     ):
@@ -463,6 +430,11 @@ class LibraryService:
         streams_per_quality = await self.settings.get("streams_per_quality", 2)
         released_only = await self.settings.get("filter_unreleased", True)
         release_buffer_days = await self.settings.get("release_buffer_days", 0)
+
+        clock = ReleaseClock(
+            item.id, item.imdb_id, details.get("networks"),
+            released_only, release_buffer_days,
+        )
 
         num_seasons = details.get("number_of_seasons", 0)
         skipped_unreleased = 0
@@ -486,9 +458,7 @@ class LibraryService:
             await asyncio.to_thread(season_folder.mkdir, parents=True, exist_ok=True)
 
             for episode in episodes:
-                if not self._episode_released(
-                    episode, released_only, release_buffer_days
-                ):
+                if not await clock.is_out(season_num, episode):
                     skipped_unreleased += 1
                     continue
                 episode_num = episode.get("episode_number", 0)
@@ -513,6 +483,11 @@ class LibraryService:
 
                         await asyncio.to_thread(strm_path.write_text, stream_url)
                         await asyncio.to_thread(strm_path.chmod, 0o644)
+
+        if item.id is None:  # first add: not written to the database yet
+            await self.db.flush()
+        clock.item_id = item.id
+        clock.save_upcoming()
 
         # Create JF-Resolve marker file in the root folder
         marker_path = folder_path / ".jfresolve"
@@ -746,6 +721,10 @@ class LibraryService:
             new_episodes = 0
             released_only = await self.settings.get("filter_unreleased", True)
             release_buffer_days = await self.settings.get("release_buffer_days", 0)
+            clock = ReleaseClock(
+                item.id, item.imdb_id, details.get("networks"),
+                released_only, release_buffer_days,
+            )
             start_season = max(1, item.last_season_checked)
             for season_num in range(start_season, current_seasons + 1):
                 try:
@@ -766,9 +745,7 @@ class LibraryService:
                 )
 
                 for episode in episodes:
-                    if not self._episode_released(
-                        episode, released_only, release_buffer_days
-                    ):
+                    if not await clock.is_out(season_num, episode):
                         continue
                     episode_num = episode.get("episode_number", 0)
                     episode_title = episode.get("name", f"Episode {episode_num}")
@@ -828,6 +805,8 @@ class LibraryService:
                                 await asyncio.to_thread(strm_path.write_text, stream_url)
                                 await asyncio.to_thread(strm_path.chmod, 0o644)
                                 new_episodes += 1
+
+            clock.save_upcoming()
 
             # Update metadata
             item.total_seasons = current_seasons
