@@ -1627,8 +1627,8 @@
                     this.settings.failover_window_seconds = 120;
                 if (this.settings.filter_unreleased === undefined)
                     this.settings.filter_unreleased = true;
-                if (!this.settings.release_buffer_days)
-                    this.settings.release_buffer_days = 7;
+                if (this.settings.release_buffer_days === undefined || this.settings.release_buffer_days === null)
+                    this.settings.release_buffer_days = 0;
                 if (this.settings.filter_adult_content === undefined)
                     this.settings.filter_adult_content = true;
 
