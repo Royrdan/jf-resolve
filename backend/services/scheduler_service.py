@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import AsyncSessionLocal
 from .library_service import LibraryService
-from . import release_times
 from .log_service import log_service
 from .populate_service import PopulateService
 from .settings_manager import SettingsManager
@@ -131,8 +130,6 @@ class SchedulerService:
         # Check if enabled
         enabled = await settings.get("series_update_enabled", False)
         if not enabled:
-            if self.scheduler.get_job("due_episodes"):
-                self.scheduler.remove_job("due_episodes")
             log_service.info("Series update is disabled")
             return
 
@@ -157,47 +154,6 @@ class SchedulerService:
             log_service.info(f"Series update scheduled: {frequency}")
         else:
             log_service.error(f"Invalid series update frequency: {frequency}")
-
-        self.scheduler.add_job(
-            self._run_due_episodes,
-            trigger=IntervalTrigger(minutes=self.DUE_TICK_MINUTES),
-            id="due_episodes",
-            name="Add episodes at their release time",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=240,
-        )
-
-    DUE_TICK_MINUTES = 10
-
-    async def _run_due_episodes(self):
-        """Refresh only the shows whose next episode has just come out. The
-        nightly update (or the add itself) wrote down those moments."""
-        due = release_times.due_items()
-        if not due:
-            return
-        async with AsyncSessionLocal() as db:
-            settings = SettingsManager(db)
-            await settings.load_cache()
-            tmdb_key = await settings.get("tmdb_api_key")
-            if not tmdb_key:
-                return
-            tmdb = TMDBService(tmdb_key)
-            try:
-                library = LibraryService(db, tmdb, settings)
-                for item_id in due:
-                    try:
-                        # Rewrites or clears this show's next moment itself.
-                        await library.refresh_item(item_id)
-                    except ValueError:
-                        release_times.forget(item_id)  # no longer in the library
-                    except Exception as e:
-                        # Left in the file, so the next tick tries again.
-                        await db.rollback()
-                        log_service.error(f"Due episode refresh failed for item {item_id}: {e!r}")
-            finally:
-                await tmdb.close()
 
     THEME_TICK_MINUTES = 5
 
