@@ -26,6 +26,7 @@ from typing import Dict, List, Optional
 
 import httpx
 
+from .episode_span import in_span
 from .log_service import log_service
 from .stream_validator import FOREIGN_DUB_RELEASE
 from .stremio_service import is_foreign_only_release
@@ -72,6 +73,7 @@ class TorBoxService:
         self.api_key = api_key
         # Hashes this resolve put in the library that were not there before.
         self.added_hashes: set = set()
+        self.no_match_hashes: set = set()  # downloaded, but episode not inside
         self.headers = {
             "Authorization": f"Bearer {api_key}",
             # TorBox's API is behind Cloudflare, which blocks default Python client
@@ -370,6 +372,9 @@ class TorBoxService:
             for f in candidates:
                 if ep_pat.search(self._file_name(f)):
                     return f.get("id")
+            for f in candidates:  # second half of a double-episode file
+                if in_span(self._file_name(f), season, episode):
+                    return f.get("id")
 
         if filename_hint:
             hint = RDService._normalise(filename_hint)
@@ -561,6 +566,7 @@ class TorBoxService:
                 f"TorBox: {infohash[:8]} downloaded but no file match "
                 f"(S{season}E{episode}) — skipping."
             )
+            self.no_match_hashes.add(infohash)
             return None
 
         url = await self.request_dl(torrent_id, file_id)
@@ -583,8 +589,10 @@ class TorBoxService:
         block_cam: bool,
         prefer_english: bool,
         min_bytes: int,
+        wanted: Optional[tuple] = None,
     ) -> List[tuple]:
-        """Return [(score, file_id, name, size)] for playable, matching files."""
+        """Return [(score, file_id, name, size)] for playable, matching files.
+        ``wanted`` is (season, episode): also accept a double-episode file."""
         matches: List[tuple] = []
         for f in files:
             name = self._file_name(f)
@@ -593,7 +601,9 @@ class TorBoxService:
                 continue
             if not self._is_video_file(name):  # skip .nfo/.srt/.jpg/sample sidecars
                 continue
-            if ep_re is not None and not ep_re.search(low):
+            if ep_re is not None and not ep_re.search(low) and not (
+                wanted and in_span(name, *wanted)
+            ):
                 continue
             if min_bytes and f.get("size", 0) < min_bytes:
                 continue
@@ -717,7 +727,7 @@ class TorBoxService:
             files = t.get("files") or await self.list_files(t.get("id"))
             for s, fid, name, size in self._score_files(
                 files, ep_re, pref_rank, strict_quality, block_cam,
-                prefer_english, min_bytes=0,
+                prefer_english, min_bytes=0, wanted=(season, episode),
             ):
                 scored.append((s, t.get("id"), fid, name, size))
 

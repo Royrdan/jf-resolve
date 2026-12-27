@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 
 import httpx
 
+from .episode_span import in_span
 from .log_service import log_service
 from .stream_validator import DEFAULT_VIDEO_DENYLIST, FOREIGN_DUB_RELEASE
 
@@ -479,6 +480,9 @@ class RDService:
             for f, ln in candidates:
                 if ep_pat.search(f.get("path", "")):
                     return ln
+            for f, ln in candidates:  # second half of a double-episode file
+                if in_span(f.get("path", ""), season, episode):
+                    return ln
 
         # 2. Exact filename hint from the addon URL
         if filename_hint:
@@ -697,7 +701,7 @@ class RDService:
 
                 file_path = files[file_idx].get("path", "").lower()
 
-                if not ep_re.search(file_path):
+                if not (ep_re.search(file_path) or in_span(file_path, season, episode)):
                     continue
 
                 if self._is_extras_path(file_path):

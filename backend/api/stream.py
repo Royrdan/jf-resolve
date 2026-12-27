@@ -25,6 +25,7 @@ from ..services.rd_service import (
     rd_filename_blocked,
 )
 from ..services import pick_memory, resolve_progress
+from ..services.episode_span import in_span
 from ..services.torbox_service import TorBoxService
 from ..services.settings_manager import SettingsManager
 from ..services.stream_validator import (
@@ -1789,7 +1790,9 @@ async def resolve_stream(
                         ep_match = re.search(rf's{season:02d}e(\d+)', resolved.lower())
                         if ep_match:
                             resolved_ep = int(ep_match.group(1))
-                            if resolved_ep != episode:
+                            if resolved_ep != episode and not in_span(
+                                resolved, season, episode
+                            ):
                                 log_service.warning(
                                     f"Season-pack mismatch (attempt {retry + 1}/{MAX_EPISODE_RETRIES + 1}) "
                                     f"for {state_key}: wanted E{episode:02d}, got E{resolved_ep:02d}."
@@ -2134,6 +2137,7 @@ async def resolve_stream(
                 )
             else:
                 uncached_attempted = True
+                queued = set()
                 # Try the best few, but keep the TOTAL wait bounded (shared
                 # deadline) so Jellyfin's play request doesn't time out when the
                 # first magnet is slow.
@@ -2154,6 +2158,7 @@ async def resolve_stream(
                         f"(up to {remaining:.0f}s)…",
                         wait_seconds=round(remaining),
                     )
+                    queued.add(ih.lower())
                     loaded = await rd_converter.load_and_wait(
                         ih, season, episode,
                         filename_hint=cname,
@@ -2181,6 +2186,15 @@ async def resolve_stream(
             RESOLVE_CACHE[cache_key] = (time.time(), final_url)
             await _remember(final_url)
             resolve_progress.finish(cache_key, True, "Source found — starting playback")
+        elif uncached_attempted and queued and queued <= rd_converter.no_match_hashes:
+            # Fully downloaded, but none contains this episode: retrying can't help.
+            log_service.warning(
+                f"No copy of {state_key} contains this episode. Returning 404."
+            )
+            raise HTTPException(
+                status_code=404,
+                detail="None of the copies found include this episode",
+            )
         elif uncached_attempted:
             # We queued an uncached download but it wasn't ready inside the wait
             # window (it keeps downloading server-side). Serving the not-cached

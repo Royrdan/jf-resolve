@@ -8,6 +8,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from .episode_span import in_span
 from .log_service import log_service
 
 
@@ -573,7 +574,9 @@ class StremioService:
             rf'season{sep}0*{s}[\s._\-]+episode{sep}0*{e}(?!\d)',
             rf'episode{sep}0*{e}[\s._\-]+season{sep}0*{s}(?!\d)',
         ]
-        return any(re.search(p, text_lower) for p in patterns)
+        return any(re.search(p, text_lower) for p in patterns) or any(
+            in_span(line, s, e) for line in text.splitlines()
+        )
 
     @staticmethod
     def _has_specific_episode_marker(text: str) -> bool:

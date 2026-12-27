@@ -17,7 +17,7 @@ import types
 
 def _load():
     pkg = types.ModuleType("backend"); pkg.__path__ = []
-    svc = types.ModuleType("backend.services"); svc.__path__ = []
+    svc = types.ModuleType("backend.services"); svc.__path__ = [os.path.join(os.path.dirname(__file__), "..", "services")]
     logm = types.ModuleType("backend.services.log_service")
 
     class _L:

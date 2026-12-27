@@ -9,6 +9,7 @@ without DROPPING any candidate (reorder-only contract).
 
 Loaded in isolation (the services package __init__ pulls auth deps we don't need).
 """
+import os
 import importlib.util
 import sys
 import types
@@ -18,7 +19,7 @@ import pytest
 
 def _load():
     pkg = types.ModuleType("backend"); pkg.__path__ = []
-    svc = types.ModuleType("backend.services"); svc.__path__ = []
+    svc = types.ModuleType("backend.services"); svc.__path__ = [os.path.join(os.path.dirname(__file__), "..", "services")]
     logm = types.ModuleType("backend.services.log_service")
 
     class _L:
@@ -40,7 +41,6 @@ def _load():
         spec.loader.exec_module(m)
         return m
 
-    import os
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     load("backend.services.zilean_service", os.path.join(here, "services/zilean_service.py"))
     S = load("backend.services.stremio_service", os.path.join(here, "services/stremio_service.py"))
