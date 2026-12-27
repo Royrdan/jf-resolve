@@ -760,6 +760,8 @@ async def resolve_stream(
         # One service instance per resolve, so the library is fetched once and the
         # torrents we add along the way are known.
         debrid_svc = debrid_service_cls(rd_api_key_val) if rd_api_key_val else None
+        if debrid_svc is not None and media_type == "movie":
+            debrid_svc.movie = (media_title, media_year)
         use_memory = remember_picks and debrid_provider == "torbox"
         # resolved url -> (infohash, file id, release name), to remember the pick
         served_refs: dict = {}
@@ -2187,13 +2189,14 @@ async def resolve_stream(
             await _remember(final_url)
             resolve_progress.finish(cache_key, True, "Source found — starting playback")
         elif uncached_attempted and queued and queued <= rd_converter.no_match_hashes:
-            # Fully downloaded, but none contains this episode: retrying can't help.
+            # Fully downloaded, but none contains it: retrying can't help.
+            what = "movie" if media_type == "movie" else "episode"
             log_service.warning(
-                f"No copy of {state_key} contains this episode. Returning 404."
+                f"No copy of {state_key} contains this {what}. Returning 404."
             )
             raise HTTPException(
                 status_code=404,
-                detail="None of the copies found include this episode",
+                detail=f"None of the copies found include this {what}",
             )
         elif uncached_attempted:
             # We queued an uncached download but it wasn't ready inside the wait

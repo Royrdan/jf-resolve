@@ -9,6 +9,7 @@ import httpx
 
 from .episode_span import in_span
 from .log_service import log_service
+from .movie_pack import hinted_file, movie_files
 from .stream_validator import DEFAULT_VIDEO_DENYLIST, FOREIGN_DUB_RELEASE
 
 
@@ -153,6 +154,8 @@ class RDService:
     POLL_INTERVAL = 2.5             # seconds between polls → ~8s ready window
     # Statuses that will never become playable → delete rather than keep.
     DEAD_STATUSES = frozenset({"magnet_error", "error", "virus", "dead"})
+
+    movie: tuple = (None, None)  # (title, year) being resolved
 
     def __init__(self, api_key: str):
         self.api_key = api_key
@@ -484,12 +487,22 @@ class RDService:
                 if in_span(f.get("path", ""), season, episode):
                     return ln
 
-        # 2. Exact filename hint from the addon URL
-        if filename_hint:
-            hint = self._normalise(filename_hint)
-            for f, ln in candidates:
-                if self._normalise(f.get("path", "").split("/")[-1]) == hint:
-                    return ln
+        # 2. Movie packs: only this movie's files, then the addon's file name
+        right = candidates
+        if season is None and episode is None:
+            right = movie_files(
+                candidates, *self.movie,
+                lambda p: p[0].get("path", ""), lambda p: p[0].get("bytes") or 0,
+            )
+        named = hinted_file(
+            right or candidates, filename_hint,
+            lambda p: p[0].get("path", ""), self._normalise,
+        )
+        if named:
+            return named[1]
+        if not right:
+            return None  # a collection without this movie
+        candidates = right
 
         # 3. Single file → use it. Ambiguous TV pack → don't guess.
         if len(candidates) == 1:

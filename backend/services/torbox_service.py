@@ -28,6 +28,7 @@ import httpx
 
 from .episode_span import in_span
 from .log_service import log_service
+from .movie_pack import hinted_file, movie_files, names_movie
 from .stream_validator import FOREIGN_DUB_RELEASE
 from .stremio_service import is_foreign_only_release
 from .rd_service import (
@@ -68,6 +69,7 @@ class TorBoxService:
     exclude_hashes: frozenset = frozenset()   # copies the library lookup must skip
     library_snapshot: Optional[List[Dict]] = None
     last_hit: Optional[Dict] = None           # identity of the last library hit
+    movie: tuple = (None, None)               # (title, year) being resolved
 
     def __init__(self, api_key: str):
         self.api_key = api_key
@@ -376,17 +378,27 @@ class TorBoxService:
                 if in_span(self._file_name(f), season, episode):
                     return f.get("id")
 
-        if filename_hint:
-            hint = RDService._normalise(filename_hint)
-            for f in candidates:
-                if RDService._normalise(self._file_name(f).split("/")[-1]) == hint:
-                    return f.get("id")
+        is_movie = season is None and episode is None
+        right = self._movie_files(candidates, *self.movie) if is_movie else candidates
+        named = hinted_file(
+            right or candidates, filename_hint, self._file_name, RDService._normalise
+        )
+        if named:
+            return named.get("id")
+        if not right:
+            return None  # a collection without this movie
+        candidates = right
 
         if len(candidates) == 1:
             return candidates[0].get("id")
         if season is not None and episode is not None:
             return None
         return max(candidates, key=lambda f: f.get("size", 0)).get("id")
+
+    def _movie_files(self, files: List[Dict], title, year) -> List[Dict]:
+        return movie_files(
+            files, title, year, self._file_name, lambda f: f.get("size") or 0
+        )
 
     # ------------------------------------------------------------------
     # Title-matching helpers (small, provider-agnostic)
@@ -746,14 +758,13 @@ class TorBoxService:
         prefer_english: bool = True,
     ) -> Optional[str]:
         """Search the user's TorBox library for a movie file."""
-        title_words = [w for w in RDService._normalise(movie_title).split() if len(w) > 1]
         pref_rank = RDService._preferred_rank(preferred_quality)
 
         library = await self._library()
         candidates = [
             t for t in library
             if str(t.get("hash", "")).lower() not in self.exclude_hashes
-            and self._title_matches(t.get("name", ""), title_words)
+            and names_movie(t.get("name", ""), movie_title)
             and (not year or str(year) in RDService._normalise(t.get("name", "")))
         ]
         candidates = self._drop_foreign_packs(candidates, prefer_english)
@@ -766,6 +777,12 @@ class TorBoxService:
         scored: List[tuple] = []
         for t in candidates:
             files = t.get("files") or await self.list_files(t.get("id"))
+            vids = [
+                f for f in files
+                if self._is_video_file(self._file_name(f))
+                and not RDService._is_extras_path(self._file_name(f))
+            ]
+            files = self._movie_files(vids, movie_title, year)
             for s, fid, name, size in self._score_files(
                 files, None, pref_rank, strict_quality, block_cam,
                 prefer_english, min_bytes=100 * 1024 * 1024,
