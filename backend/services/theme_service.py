@@ -197,6 +197,11 @@ class CopyChecker:
 
 
 class ThemeService:
+    # Personal suggestions reuse the checks, the id matching and the slow adder
+    # with their own item table (see suggestion_service.py).
+    item_model = ThemeItem
+    added_via = "themes"
+
     def __init__(
         self,
         db: AsyncSession,
@@ -966,7 +971,7 @@ class ThemeService:
                     tmdb_id=tmdb_id,
                     media_type=media_type,
                     quality_versions=qualities,
-                    added_via="themes",
+                    added_via=self.added_via,
                 )
                 state, error = "added", None
                 log_service.info(f"Themes: added {media_type}:{tmdb_id} {title}")
@@ -984,9 +989,9 @@ class ThemeService:
                 log_service.warning(f"Themes: could not add {title}: {error}")
             # Every row that holds this title shares the outcome.
             same = await self.db.execute(
-                select(ThemeItem).where(
-                    ThemeItem.tmdb_id == tmdb_id,
-                    ThemeItem.type.in_(
+                select(self.item_model).where(
+                    self.item_model.tmdb_id == tmdb_id,
+                    self.item_model.type.in_(
                         ("movie",) if media_type == "movie" else ("series", "episode")
                     ),
                 )

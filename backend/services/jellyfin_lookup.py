@@ -23,7 +23,7 @@ without an id is simply not shown yet, never guessed.
 """
 
 from pathlib import PurePosixPath
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import httpx
 
@@ -32,22 +32,27 @@ from .log_service import log_service
 TIMEOUT_SECONDS = 30.0
 
 
+class JellyfinDown(RuntimeError):
+    """Jellyfin did not answer; keep whatever is already stored."""
+
+
+def _unrestricted(user) -> bool:
+    policy = user.get("Policy") or {}
+    return (
+        not policy.get("IsDisabled")
+        and policy.get("EnableAllFolders", True)
+        and policy.get("MaxParentalRating") is None
+        and not policy.get("BlockUnratedItems")
+        and not policy.get("BlockedTags")
+    )
+
+
 def pick_user(users) -> Optional[str]:
     """Id of a user who can see the whole library: all folders, no rating
     limit, no blocked tags. Administrators first. None if nobody qualifies -
     better no answer than a partial one."""
 
-    def unrestricted(user) -> bool:
-        policy = user.get("Policy") or {}
-        return (
-            not user.get("Policy", {}).get("IsDisabled")
-            and policy.get("EnableAllFolders", True)
-            and policy.get("MaxParentalRating") is None
-            and not policy.get("BlockUnratedItems")
-            and not policy.get("BlockedTags")
-        )
-
-    able = [u for u in users if isinstance(u, dict) and u.get("Id") and unrestricted(u)]
+    able = [u for u in users if isinstance(u, dict) and u.get("Id") and _unrestricted(u)]
     able.sort(key=lambda u: not (u.get("Policy") or {}).get("IsAdministrator"))
     return able[0]["Id"] if able else None
 
@@ -63,6 +68,9 @@ class JellyfinLookup:
         self._ids: set = set()
         self._episodes: Dict[tuple, Dict[int, str]] = {}
         self._user_id: Optional[str] = None
+        self._full_view: set = set()  # users who can see every title
+        # Jellyfin id -> {"type", "title", "year", "tmdb_id", "folder"}
+        self.titles: Dict[str, Dict] = {}
         self.ok = False  # True once the title list was fetched this pass
 
     @classmethod
@@ -98,6 +106,9 @@ class JellyfinLookup:
         if not isinstance(users, list) or not users:
             return False
         self._user_id = pick_user(users)
+        self._full_view = {
+            u["Id"] for u in users if isinstance(u, dict) and u.get("Id") and _unrestricted(u)
+        }
         if not self._user_id:
             log_service.warning(
                 "Jellyfin lookup: no user without parental limits to list the "
@@ -123,6 +134,7 @@ class JellyfinLookup:
                 continue
             self._ids.add(item_id)
             media_type = "movie" if kind == "Movie" else "tv"
+            folder = None
             if path:
                 # A film's path is its file; its folder is what jf-resolve knows.
                 folder = str(PurePosixPath(path).parent) if kind == "Movie" else path
@@ -130,6 +142,13 @@ class JellyfinLookup:
             tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
             if tmdb and str(tmdb).isdigit():
                 self._by_tmdb.setdefault((media_type, int(tmdb)), item_id)
+            self.titles[item_id] = {
+                "type": "movie" if kind == "Movie" else "series",
+                "title": item.get("Name") or "",
+                "year": item.get("ProductionYear"),
+                "tmdb_id": int(tmdb) if tmdb and str(tmdb).isdigit() else None,
+                "folder": folder.rstrip("/") if folder else None,
+            }
         self.ok = True
         return True
 
@@ -168,6 +187,95 @@ class JellyfinLookup:
                     found.setdefault(int(ep["IndexNumber"]), ep["Id"])
             self._episodes[key] = found
         return self._episodes[key].get(int(episode))
+
+    # ------------------------------------------------- one profile's history
+
+    HISTORY_PAGE = 1000
+
+    async def _items(self, user_id: str, kinds: str, filters: str, **more) -> List[Dict]:
+        """Every matching item for one user, a page at a time. Raises
+        JellyfinDown if any page fails: half a history is worse than none."""
+        out: List[Dict] = []
+        for page in range(50):
+            data = await self._get(
+                "/Items",
+                {
+                    "userId": user_id,
+                    "Recursive": "true",
+                    "IncludeItemTypes": kinds,
+                    "Filters": filters,
+                    "SortBy": "DatePlayed",
+                    "SortOrder": "Descending",
+                    "StartIndex": page * self.HISTORY_PAGE,
+                    "Limit": self.HISTORY_PAGE,
+                    "EnableImages": "false",
+                    "EnableTotalRecordCount": "false",
+                    **more,
+                },
+            )
+            if data is None:
+                raise JellyfinDown(f"no answer for {kinds} {filters}")
+            batch = data.get("Items") or []
+            out.extend(batch)
+            if len(batch) < self.HISTORY_PAGE:
+                break
+        return out
+
+    async def history(self, user_id: str) -> Dict[str, Dict]:
+        """What one profile has watched or started: Jellyfin id of the film or
+        show -> {"played", "started", "last_watched", "times"}, plus
+        "favourite". Each title is there once however often it was replayed.
+
+        ``played`` is 1 for a finished film and the number of DIFFERENT finished
+        episodes for a show; ``times`` counts replays. A favourite nobody has
+        watched is listed with both at zero.
+
+        Shows are worked out from their episodes: asking Jellyfin for the played
+        state of a SERIES takes it 9-19 s. This way 2,900 watched episodes cost
+        three calls of 1.3 s (measured 27 Dec 2026).
+        """
+        out: Dict[str, Dict] = {}
+        seen: set = set()
+
+        def note(title_id, item, finished, started):
+            entry = out.setdefault(
+                title_id,
+                {"played": 0, "started": False, "last_watched": None, "times": 0,
+                 "favourite": False},
+            )
+            data = item.get("UserData") or {}
+            if finished or started:
+                entry["played"] += 1 if finished else 0
+                entry["started"] = True
+                entry["times"] += max(1, int(data.get("PlayCount") or 0))
+                last = data.get("LastPlayedDate")
+                if last and last > (entry["last_watched"] or ""):
+                    entry["last_watched"] = last
+            return entry
+
+        for kind, owner in (("Movie", "Id"), ("Episode", "SeriesId")):
+            for filters in ("IsPlayed", "IsResumable"):
+                for item in await self._items(user_id, kind, filters):
+                    if not item.get(owner) or item.get("Id") in seen:
+                        continue
+                    seen.add(item.get("Id"))
+                    note(item[owner], item, filters == "IsPlayed", True)
+        for item in await self._items(
+            user_id, "Movie,Series", "IsFavorite", EnableUserData="false"
+        ):
+            if item.get("Id"):
+                note(item["Id"], item, False, False)["favourite"] = True
+        return out
+
+    async def visible_ids(self, user_id: str) -> set:
+        """Ids of the films and shows this profile is allowed to see."""
+        if not await self.load():
+            raise JellyfinDown("no title list")
+        if user_id in self._full_view:
+            return set(self._ids)
+        items = await self._items(user_id, "Movie,Series", "", EnableUserData="false",
+                                  SortBy="SortName", SortOrder="Ascending")
+        return {i["Id"] for i in items if i.get("Id")}
 
     async def close(self):
         if self._client is not None and self._owns_client:

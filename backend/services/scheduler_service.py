@@ -15,7 +15,8 @@ from .library_service import LibraryService
 from .log_service import log_service
 from .populate_service import PopulateService
 from .settings_manager import SettingsManager
-from .theme_service import ThemeService
+from .suggestion_service import SuggestionService, write_lock
+from .theme_service import CopyChecker, ThemeService
 from .tmdb_service import TMDBService
 
 
@@ -27,6 +28,7 @@ class SchedulerService:
         self.is_running = False
         self._last_theme_add = 0.0  # monotonic time of the last themed-rows add
         self._last_theme_ids = 0.0  # monotonic time of the last Jellyfin id pass
+        self._last_suggestion_ids = 0.0  # the same for personal suggestions
 
     async def start(self):
         """Start the scheduler"""
@@ -172,6 +174,18 @@ class SchedulerService:
             coalesce=True,
             misfire_grace_time=240,
         )
+        # Personal suggestions: checks often whether tonight's build (03:30
+        # Brisbane) is still to be done, so a restart only delays it.
+        self.scheduler.add_job(
+            self._run_suggestion_builds,
+            trigger=IntervalTrigger(minutes=10),
+            id="suggestion_build",
+            name="Personal suggestions: nightly build",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=240,
+        )
 
     async def _run_theme_tick(self):
         """1. Ask Jellyfin which themed titles it has now (read-only), while any
@@ -185,39 +199,85 @@ class SchedulerService:
                 settings = SettingsManager(db)
                 await settings.load_cache()
                 themes = ThemeService(db, settings=settings)
-                if await themes._current() is None:
-                    return
-                # The Jellyfin listing costs it ~3.4 s, so only ask while a
-                # title is still waiting for its id, plus a full re-check a few
-                # times a day in case something was renamed or removed there.
-                if (
-                    await themes.needs_ids()
-                    or time.monotonic() - self._last_theme_ids > 6 * 3600
-                ):
-                    await themes.reconcile()
-                    self._last_theme_ids = time.monotonic()
+                if await themes._current() is not None:
+                    self._last_theme_ids = await self._tend_rows(
+                        db, settings, themes, self._last_theme_ids, "Themed rows"
+                    )
+            except Exception as e:
+                log_service.error(f"Themed rows tick failed: {e!r}")
+        # After the themed rows and in a session of its own: same slow adder,
+        # same waiting time between adds, themed titles first.
+        async with AsyncSessionLocal() as db:
+            try:
+                settings = SettingsManager(db)
+                await settings.load_cache()
+                suggestions = SuggestionService(db, settings=settings)
+                if await suggestions._current_items():
+                    self._last_suggestion_ids = await self._tend_rows(
+                        db, settings, suggestions, self._last_suggestion_ids, "Suggestions"
+                    )
+            except Exception as e:
+                log_service.error(f"Suggestions tick failed: {e!r}")
 
-                if not await settings.get("theme_add_enabled", True):
-                    return
-                interval = float(await settings.get("theme_add_interval_minutes", 10))
-                if time.monotonic() - self._last_theme_add < interval * 60 - 5:
-                    return
-                if not await themes.pending_adds():
-                    return
+    async def _tend_rows(self, db, settings, rows, last_ids: float, name: str) -> float:
+        """Jellyfin ids, then one slow add. Returns when ids were last asked for."""
+        # The Jellyfin listing costs it ~3.4 s, so only ask while a title is
+        # still waiting for its id, plus a full re-check a few times a day in
+        # case something was renamed or removed there.
+        if await rows.needs_ids() or time.monotonic() - last_ids > 6 * 3600:
+            await rows.reconcile()
+            last_ids = time.monotonic()
+
+        if not await settings.get("theme_add_enabled", True):
+            return last_ids
+        interval = float(await settings.get("theme_add_interval_minutes", 10))
+        if time.monotonic() - self._last_theme_add < interval * 60 - 5:
+            return last_ids
+        if not await rows.pending_adds():
+            return last_ids
+        tmdb_key = await settings.get("tmdb_api_key")
+        if not tmdb_key:
+            return last_ids
+        batch = int(await settings.get("theme_add_batch", 2))
+        tmdb = TMDBService(tmdb_key)
+        try:
+            library = LibraryService(db, tmdb, settings)
+            self._last_theme_add = time.monotonic()
+            done = await rows.add_missing(library, batch)
+            log_service.info(f"{name}: add batch {done}")
+        finally:
+            await tmdb.close()
+        return last_ids
+
+    async def _run_suggestion_builds(self):
+        """Tonight's "because you watched" rows, for each profile still due."""
+        if write_lock.locked():
+            return  # a draft is being checked; next time round
+        async with AsyncSessionLocal() as db:
+            try:
+                settings = SettingsManager(db)
+                await settings.load_cache()
+                due = await SuggestionService(db, settings=settings).due()
                 tmdb_key = await settings.get("tmdb_api_key")
-                if not tmdb_key:
+                if not due or not tmdb_key:
                     return
-                batch = int(await settings.get("theme_add_batch", 2))
                 tmdb = TMDBService(tmdb_key)
                 try:
-                    library = LibraryService(db, tmdb, settings)
-                    self._last_theme_add = time.monotonic()
-                    done = await themes.add_missing(library, batch)
-                    log_service.info(f"Themed rows: add batch {done}")
+                    async with write_lock:
+                        for user in due:
+                            service = SuggestionService(
+                                db, tmdb, settings, copy_checker=CopyChecker(settings)
+                            )
+                            report = await service.build(user)
+                            log_service.info(
+                                f"Suggestions: {report['audience']} build, "
+                                f"{len(report['rows'])} row(s), "
+                                f"{len(report['new_titles'])} new title(s) {report['notes']}"
+                            )
                 finally:
                     await tmdb.close()
             except Exception as e:
-                log_service.error(f"Themed rows tick failed: {e!r}")
+                log_service.error(f"Suggestions build failed: {e!r}")
 
     def _get_cron_trigger(self, frequency: str) -> Optional[CronTrigger]:
         """Convert frequency string to cron trigger"""

@@ -30,6 +30,9 @@ class TMDBService:
             response.raise_for_status()
             return response.json()
         except httpx.HTTPError as e:
+            # The message carries the full address, key included. Clean it on the
+            # exception itself so nothing further up can log the key either.
+            e.args = (str(e).replace(self.api_key, "***"),)
             log_service.error(f"TMDB API error: {e}")
             raise
 
@@ -128,6 +131,14 @@ class TMDBService:
     async def get_release_dates(self, tmdb_id: int) -> Dict:
         """Every release of a movie by country and kind (cinema, digital, disc...)"""
         return await self._request(f"movie/{tmdb_id}/release_dates")
+
+    async def get_recommendations(
+        self, tmdb_id: int, media_type: str, page: int = 1
+    ) -> Dict:
+        """Titles TMDB suggests to people who liked this one (20 a page)"""
+        return await self._request(
+            f"{media_type}/{tmdb_id}/recommendations", {"page": page}
+        )
 
     async def get_external_ids(self, tmdb_id: int, media_type: str) -> Dict:
         """Get external IDs (IMDB, etc.) for a TMDB ID"""
