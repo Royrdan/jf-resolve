@@ -8,10 +8,12 @@ from . import theme_checks as checks
 
 AUDIENCES = checks.AUDIENCES
 WEEK_SECONDS = 6.5 * 86400  # see allowance_left
-NEW_PER_WEEK = 10
-BECAUSE_NEW_PER_WEEK = 4
-ROWS = 3
-ITEMS_PER_ROW = 20
+NEW_PER_WEEK = 40
+BECAUSE_NEW_PER_WEEK = 15
+# "Because you watched" rows. Fewer for kids, where reviewed ages run out first.
+ROWS = {"adults": 8, "kids": 6}
+AI_ROWS = 8
+ITEMS_PER_ROW = 30
 # A row with fewer library titles than this goes to another source instead. Lower
 # for kids, where every title also needs a reviewed age.
 MIN_READY = {"adults": 10, "kids": 5}
@@ -156,11 +158,11 @@ def order_sources(pool: List[Dict], nights_used: Dict[tuple, int]) -> List[Dict]
 
 
 def next_source(ordered: List[Dict], tried: set, chosen: List[Dict]) -> Optional[Dict]:
-    """The next title to try. The second row prefers the other kind than the
-    first, so films and shows are mixed whenever the profile watches both."""
+    """The next title to try. Each row prefers the other kind than the
+    one before, so films and shows are mixed whenever the profile watches both."""
     left = [h for h in ordered if h["key"] not in tried]
-    if len(chosen) == 1:
-        other = [h for h in left if h["type"] != chosen[0]["type"]]
+    if chosen:
+        other = [h for h in left if h["type"] != chosen[-1]["type"]]
         return (other or left or [None])[0]
     return left[0] if left else None
 

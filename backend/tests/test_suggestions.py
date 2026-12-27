@@ -38,7 +38,8 @@ from backend.models.suggestion import (  # noqa: E402
 from backend.models.theme import ThemeCatalogue, ThemeItem, ThemeRow  # noqa: E402
 from backend.services import suggestion_checks as rules  # noqa: E402
 from backend.services.jellyfin_lookup import JellyfinLookup  # noqa: E402
-from backend.services.suggestion_service import SuggestionService  # noqa: E402
+from backend.services import suggestion_service  # noqa: E402
+from backend.services.suggestion_service import DraftError, SuggestionService  # noqa: E402
 from backend.services.theme_service import ThemeService  # noqa: E402
 
 GROWNUP = "a" * 32
@@ -187,6 +188,17 @@ async def db():
 @pytest.fixture
 def world():
     return World()
+
+
+@pytest.fixture(autouse=True)
+def small_numbers(monkeypatch):
+    """The tests are about the rules, not today's tuning, so the row counts and
+    allowances are fixed here at sizes the little test world can fill."""
+    monkeypatch.setattr(rules, "ROWS", {"adults": 3, "kids": 3})
+    monkeypatch.setattr(rules, "ITEMS_PER_ROW", 20)
+    monkeypatch.setattr(rules, "NEW_PER_WEEK", 10)
+    monkeypatch.setattr(rules, "BECAUSE_NEW_PER_WEEK", 4)
+    monkeypatch.setattr(suggestion_service, "AGES_NEEDED_MAX", 60)
 
 
 def service(db, world, **settings):
@@ -678,7 +690,7 @@ async def test_draft_drops_what_it_should_and_goes_first(db, world):
     rep = reply["profiles"][GROWNUP]
     assert reply["stored"] and [k["tmdb_id"] for k in rep["kept"]] == [100, 101, 102]
     assert [d["reason"] for d in rep["dropped"]] == [
-        "already in this row", "already watched or started",
+        "already in one of these rows", "already watched or started",
         "film not found in the film database", "type must be movie or series"]
     out = await rows(db, world)
     assert out[0]["id"] == "picked-for-you" and out[0]["kind"] == "ai" and out[0]["because"] is None
@@ -687,6 +699,32 @@ async def test_draft_drops_what_it_should_and_goes_first(db, world):
     await service(db, world).build(GROWNUP, today=JULY)
     out = await rows(db, world)
     assert ids(out[0]) == [100, 101, 102] and not set(ids(out[0])) & set(ids(out[1]))
+
+
+async def test_a_profile_can_send_several_picked_rows(db, world):
+    in_library(world, *range(100, 130))
+    world.watch_film(GROWNUP, 104, day=1)
+
+    def row(title, *numbers, **more):
+        return {"title": title, **more, "items": [
+            {"type": "movie", "title": name(n), "tmdb_id": n} for n in numbers]}
+    sent = {"rows": [row("Picked for You", 100, 101, 102), row("Dry Comedies", 102, 103, 104, 105, 106),
+                     row("Too Short", 107, 108), row("Dry Comedies", 109, 110, 111)]}
+    reply = await service(db, world).submit_suggestions({"profiles": {GROWNUP: sent}})
+    rep = reply["profiles"][GROWNUP]
+    assert reply["stored"] and [r["stored"] for r in rep["rows"]] == [True, True, False, True]
+    out = await rows(db, world)
+    assert [r["title"] for r in out] == ["Picked for You", "Dry Comedies", "Dry Comedies"]
+    assert out[0]["id"] == "picked-for-you" and len({r["id"] for r in out}) == 3
+    assert [ids(r) for r in out] == [[100, 101, 102], [103, 105, 106], [109, 110, 111]]
+    # A new set replaces the whole old one; a set with nothing usable replaces nothing.
+    await service(db, world).submit_suggestions({"profiles": {GROWNUP: {"rows": [row("New", 112, 113, 114)]}}})
+    assert [r["title"] for r in await rows(db, world)] == ["New"]
+    bad = await service(db, world).submit_suggestions({"profiles": {GROWNUP: {"rows": [row("Bad", 104)]}}})
+    assert not bad["stored"] and [r["title"] for r in await rows(db, world)] == ["New"]
+    for nonsense in ({"rows": []}, {"rows": [{"title": "x"}]}, {"rows": [row("x", 100)] * 9}):
+        with pytest.raises(DraftError):
+            await service(db, world).submit_suggestions({"profiles": {GROWNUP: nonsense}})
 
 
 async def test_kids_draft_needs_reviewed_ages(db, world):

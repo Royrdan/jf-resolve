@@ -3,16 +3,17 @@
 Two kinds of row, both per profile:
 * ``because`` - "Because you watched X", rebuilt every night from the profile's
   own history and the film database's recommendations. No AI.
-* ``ai``      - "Picked for You", sent weekly by an outside job.
+* ``ai``      - "Picked for You" and other hand-picked rows, sent weekly by an
+                outside job.
 
   GET  /api/suggestions/active?user=<jellyfin user id>   (no login, TV app)
   GET  /api/suggestions/brief?user=<id>                  what the weekly job needs
   POST /api/suggestions/ages                             reviewed minimum ages
-  POST /api/suggestions/draft                            the weekly row
+  POST /api/suggestions/draft                            the weekly rows
   POST /api/suggestions/rebuild?user=<id>&dry_run=1      nightly build by hand
 
 Settings: ``suggestion_profiles`` {"<jellyfin user id>": "adults" | "kids"},
-``suggestion_new_per_week`` (10), ``suggestion_because_new_per_week`` (4).
+``suggestion_new_per_week`` (40), ``suggestion_because_new_per_week`` (15).
 
 The title checks, the copy check, the slow adder and the Jellyfin id matching
 are the themed rows' own (this class extends ThemeService); only the tables
@@ -57,12 +58,12 @@ from .theme_service import (
 # Builds and drafts both rewrite a profile's rows, so one at a time.
 write_lock = asyncio.Lock()
 
-MAX_SOURCES_TRIED = 25
+MAX_SOURCES_TRIED = 60
 RECOMMENDATION_PAGES = 3
 NEW_PER_ROW = 2
 NEW_TRIED_PER_ROW = 6
 MIN_AI_ITEMS = 3  # the TV app hides a shorter row
-AGES_NEEDED_MAX = 60
+AGES_NEEDED_MAX = 150
 AGE_RETRY_DAYS = 60  # ask again about a title no review was found for
 NEEDS_ID_HOURS = 48
 RUNS_KEPT = 60
@@ -530,7 +531,7 @@ class SuggestionService(ThemeService):
             await self._nights_used(user, today),
         )
         chosen, plan, tried = [], [], set()
-        while len(plan) < rules.ROWS and len(tried) < MAX_SOURCES_TRIED:
+        while len(plan) < rules.ROWS[audience] and len(tried) < MAX_SOURCES_TRIED:
             source = rules.next_source(ordered, tried, chosen)
             if source is None:
                 break
@@ -787,7 +788,10 @@ class SuggestionService(ThemeService):
         return sources + [c for _, c in candidates]
 
     async def submit_suggestions(self, body, source: str = "draft") -> Dict:
-        """Check the weekly picks and store one "ai" row per profile."""
+        """Check the weekly picks and store each profile's "ai" rows.
+
+        A profile sends either one row ({"title", "reason", "items"}) or several
+        ({"rows": [{"id", "title", "reason", "items"}, ...]}), in display order."""
         wanted = body.get("profiles") if isinstance(body, dict) else None
         if not isinstance(wanted, dict) or not wanted:
             raise DraftError('expected {"profiles": {"<user id>": {"title": ..., "items": [...]}}}')
@@ -796,18 +800,22 @@ class SuggestionService(ThemeService):
             user = rules.user_key(name)
             if user not in profiles:
                 raise DraftError(f"unknown profile {str(name)[:40]!r}")
-            if not isinstance(row, dict) or not isinstance(row.get("items"), list) or not row["items"]:
-                raise DraftError(f"profile {user} has no items list")
-            plan[user] = row
+            sent = row.get("rows") if isinstance(row, dict) and "rows" in row else [row]
+            if not isinstance(sent, list) or not sent or len(sent) > rules.AI_ROWS:
+                raise DraftError(f"profile {user} needs 1 to {rules.AI_ROWS} rows")
+            for r in sent:
+                if not isinstance(r, dict) or not isinstance(r.get("items"), list) or not r["items"]:
+                    raise DraftError(f"profile {user} has a row with no items list")
+            plan[user] = sent
         await self.harvest_ages()
         await self._settle_adds()
         report = {"stored": False, "profiles": {}, "notes": []}
         lookup = None
         try:
             lookup = await self._open_lookup()
-            for user, row in plan.items():
+            for user, sent in plan.items():
                 try:
-                    rep = await self._draft_row(lookup, user, profiles[user], row, source)
+                    rep = await self._draft_rows(lookup, user, profiles[user], sent, source)
                 except Exception as e:
                     await self.db.rollback()
                     detail = f"{type(e).__name__}: {e}"[:300]
@@ -826,7 +834,7 @@ class SuggestionService(ThemeService):
         }
         return report
 
-    async def _draft_row(self, lookup, user, audience, row, source) -> Dict:
+    async def _draft_rows(self, lookup, user, audience, sent, source) -> Dict:
         view = await self._view(lookup, user)
         ages = await self._ages()
         semaphore = asyncio.Semaphore(CHECK_CONCURRENCY)
@@ -859,17 +867,22 @@ class SuggestionService(ThemeService):
                     return {"ok": False, "reason": "kids age check: no age for this title"}
             return result
 
-        results = await asyncio.gather(*(run(r) for r in row["items"]))
+        # Every row's titles together: one allowance and no title twice.
+        raws = [(n, raw) for n, r in enumerate(sent) for raw in r["items"]]
+        results = await asyncio.gather(*(run(raw) for _, raw in raws))
         misses = sum(1 for r in results if r.get("copy_miss"))
         checked = misses + sum(1 for r in results if r["ok"])
         promised = await self._promised(user)
         left = (await self.allowance(user))["ai"]
-        items, kept, dropped, taken = [], [], [], set()
+        rows, kept, dropped, taken = [[] for _ in sent], [], [], set()
 
-        for raw, result in zip(row["items"], results):
+        for (n, raw), result in zip(raws, results):
+            items = rows[n]
+
             def drop(reason):
                 dropped.append(
-                    {"title": raw.get("title") if isinstance(raw, dict) else None, "reason": reason}
+                    {"title": raw.get("title") if isinstance(raw, dict) else None,
+                     "reason": reason, "row": n}
                 )
 
             if not result["ok"]:
@@ -885,7 +898,7 @@ class SuggestionService(ThemeService):
                     drop(f"kids age check: the age on record is {age.min_age:g} ({age.source})")
                     continue
             if key in taken:
-                drop("already in this row")
+                drop("already in one of these rows")
                 continue
             if key in view["seen"]:
                 drop("already watched or started")
@@ -906,24 +919,31 @@ class SuggestionService(ThemeService):
             items.append({**item, "jellyfin_id": jellyfin_id, "new": new})
             notes = result["notes"] + ([] if in_library else ["new to the library"])
             kept.append(
-                {k: v for k, v in {**item, "notes": notes}.items() if v not in (None, [], "")}
+                {k: v for k, v in {**item, "notes": notes, "row": n}.items()
+                 if v not in (None, [], "")}
             )
         # Ages the job looked up are worth keeping even when the row is not.
         await self.db.commit()
 
-        rep = {"stored": False, "title": str(row.get("title") or "Picked for You")[:255],
+        titles = [str(r.get("title") or "Picked for You").strip()[:255] for r in sent]
+        good = [n for n, items in enumerate(rows) if len(items) >= MIN_AI_ITEMS]
+        rep = {"stored": False, "title": titles[0],
+               "rows": [{"title": titles[n], "kept": len(rows[n]), "stored": False}
+                        for n in range(len(sent))],
                "kept": kept, "dropped": dropped, "notes": []}
         if checked >= COPY_OUTAGE_MIN_ITEMS and misses / checked > COPY_OUTAGE_SHARE:
             rep["notes"].append(
                 f"Not stored: {misses} of {checked} titles had no playable copy, which means "
                 f"the copy sources are not answering. The previous row was kept."
             )
-        elif len(items) < MIN_AI_ITEMS:
+        elif not good:
             rep["notes"].append(
-                f"Not stored: only {len(items)} title(s) passed the checks. The previous row was kept."
+                f"Not stored: no row had {MIN_AI_ITEMS} titles that passed the checks. "
+                f"The previous rows were kept."
             )
         else:
             await self._drop_rows(user, "ai")
+            taken = {(i["type"], i["tmdb_id"]) for n in good for i in rows[n]}
             # No title twice on one screen: the weekly pick wins.
             for old in (await self._items(
                 [r.id for r in await self._user_rows(user, "because")]
@@ -931,17 +951,28 @@ class SuggestionService(ThemeService):
                 for i in old:
                     if (i.type, i.tmdb_id) in taken:
                         await self.db.delete(i)
-            await self._save_row(
-                SuggestionRow(
-                    user_id=user, kind="ai", position=0, slug="picked-for-you",
-                    title=rep["title"], reason=str(row.get("reason") or "").strip() or None,
-                    source=source, created_at=time.time(),
-                ),
-                items,
-            )
+            now, slugs = time.time(), set()
+            for n in good:
+                slug = "picked-" + checks.slugify(str(sent[n].get("id") or titles[n]))
+                if titles[n] == "Picked for You":
+                    slug = "picked-for-you"
+                # The TV app keys rows on this, so never the same one twice.
+                slug = slug if slug not in slugs else f"{slug}-{n}"
+                slugs.add(slug)
+                await self._save_row(
+                    SuggestionRow(
+                        user_id=user, kind="ai", position=n, slug=slug, title=titles[n],
+                        reason=str(sent[n].get("reason") or "").strip() or None,
+                        source=source, created_at=now,
+                    ),
+                    rows[n],
+                )
+                rep["rows"][n]["stored"] = True
             await self.db.commit()
             await self._settle_adds()
             rep["stored"] = True
-        rep["new_titles"] = sum(1 for i in items if i["new"]) if rep["stored"] else 0
+        rep["new_titles"] = (
+            sum(1 for n in good for i in rows[n] if i["new"]) if rep["stored"] else 0
+        )
         rep["new_titles_left"] = (await self.allowance(user))["ai"]
         return rep
