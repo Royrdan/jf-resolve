@@ -27,7 +27,8 @@ from .log_service import log_service
 
 SHORT_PLAY_SECONDS = 60      # "barely watched"
 GOOD_PLAY_SECONDS = 300      # "watched properly"
-SHORT_PLAY_WINDOW = 180      # both short plays must have ended this recently
+SHORT_PLAY_WINDOW = 180      # a short play is re-tested only this soon after it
+THIRD_TRY_SECONDS = 300      # opened and closed twice in this time: the third open switches copy
 SPARE_DELAY_SECONDS = 90     # let a resolve settle before deleting its spares
 PROTECT_SECONDS = 6 * 3600   # a replaced copy may still be playing somewhere
 
@@ -144,6 +145,7 @@ async def reject(state_key: str, infohash: str, reason: str, hard: bool = True) 
                 db.add(row)
             row.hard = 1 if (hard or row.hard) else 0
             row.reason = (reason or "")[:255]
+            row.created_at = time.time()  # newest skip goes last in line
             # cache_key is "<state_key padded with None>:<quality>:<index>"
             await db.execute(
                 delete(StreamPick).where(
@@ -186,6 +188,24 @@ async def get_rejected(state_key: str) -> Tuple[Set[str], Set[str]]:
         return set(), set()
 
 
+async def skip_times(state_key: str) -> Dict[str, float]:
+    """When each soft-skipped copy was last skipped, so that once every copy has
+    been skipped they take turns instead of the top one always coming back."""
+    try:
+        async with AsyncSessionLocal() as db:
+            rows = (
+                await db.execute(
+                    select(RejectedCopy).where(
+                        RejectedCopy.state_key == state_key, RejectedCopy.hard == 0
+                    )
+                )
+            ).scalars().all()
+        return {r.infohash: r.created_at for r in rows}
+    except Exception as e:
+        log_service.warning(f"pick memory: skip order failed for {state_key}: {e}")
+        return {}
+
+
 # ── playback feedback ───────────────────────────────────────────────────────
 def _ts(value: str) -> float:
     base, _, frac = value.rstrip("Z").partition(".")
@@ -214,6 +234,11 @@ def judge(
 ) -> Tuple[str, float]:
     """('good' | 'reject' | 'recheck' | 'ok', time of the newest short stop)."""
     plays = [p for p in plays if p[0] >= picked_at]
+    # Checked first and whatever the history: opening it a third time this quickly
+    # is the viewer asking for another copy, even of one they once watched.
+    recent = [b for a, b in plays if now - a <= THIRD_TRY_SECONDS]
+    if len(recent) >= 2:
+        return "reject", max(recent)
     if not confirmed and any(b - a >= GOOD_PLAY_SECONDS for a, b in plays):
         return "good", 0.0
     short = [
@@ -222,8 +247,6 @@ def judge(
     ]
     if not short:
         return "ok", 0.0
-    if len(short) >= 2 and not confirmed:
-        return "reject", max(short)
     return "recheck", max(short)
 
 
@@ -245,7 +268,7 @@ async def check_feedback(cache_key: str, state_key: str, settings) -> str:
 
     'ok'      keep serving it
     'recheck' it was opened and closed straight away once: test it again
-    'reject'  that happened twice in a row: the copy has been skipped
+    'reject'  third open within THIRD_TRY_SECONDS: the copy has been skipped
     Each short play is acted on once.
     """
     lock = _feedback_locks.setdefault(cache_key, asyncio.Lock())

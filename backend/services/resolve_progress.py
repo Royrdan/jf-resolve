@@ -99,6 +99,17 @@ def begin(key: str, message: str, **detail) -> None:
         pass
 
 
+def switching(key: str) -> None:
+    """The viewer's third quick try: say on every line that this is a new copy."""
+    try:
+        entry = _BOARD.get(key)
+        if entry is not None:
+            entry["switching"] = True
+            entry["message"] = "Trying a different copy…"
+    except Exception:
+        pass
+
+
 def publish(key: str, phase: str, message: str, **detail) -> None:
     """Record the current phase of an in-flight resolve."""
     try:
@@ -109,7 +120,9 @@ def publish(key: str, phase: str, message: str, **detail) -> None:
             _BOARD[key] = entry
         entry["state"] = "active"
         entry["phase"] = phase
-        entry["message"] = message
+        entry["message"] = (
+            f"Trying a different copy · {message}" if entry.get("switching") else message
+        )
         entry["detail"] = dict(detail)
         entry["updated"] = now
         _prune(now)
@@ -129,6 +142,16 @@ def finish(key: str, ok: bool, message: str, **detail) -> None:
         # Terminal phase too, not just terminal state — an entry left reading
         # phase="walk" after the walk succeeded is a lie to anyone reading it.
         entry["phase"] = "done" if ok else "failed"
+        if ok and entry.get("switching"):
+            message = (
+                "No other copy found — playing the same one"
+                if detail.get("same_copy")
+                else "Different copy found — starting playback"
+            )
+            # A waiter on the same resolve finishes again: keep the first answer.
+            if entry.get("switch_result"):
+                message = entry["switch_result"]
+            entry["switch_result"] = message
         entry["message"] = message
         if detail:
             entry["detail"] = dict(detail)

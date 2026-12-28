@@ -54,6 +54,18 @@ def test_publish_then_get_round_trips(rp):
     assert snap["updated_ms_ago"] >= 0
 
 
+def test_switching_is_said_on_every_line_then_forgotten(rp):
+    rp.begin("k", "Getting ready…")
+    rp.switching("k")
+    assert rp.get("k")["message"] == "Trying a different copy…"
+    rp.publish("k", "walk", "Checking source 2 of 9")
+    assert rp.get("k")["message"] == "Trying a different copy · Checking source 2 of 9"
+    rp.finish("k", True, "Ready")
+    assert rp.get("k")["message"] == "Different copy found — starting playback"
+    rp.begin("k", "Getting ready…")
+    assert rp.get("k")["message"] == "Getting ready…"
+
+
 def test_begin_does_not_rewind_an_active_entry(rp):
     """The coalescing case: leader is mid-walk, a second caller arrives."""
     rp.begin("k", "Getting ready…")

@@ -24,6 +24,7 @@ from backend import database  # noqa: E402
 from backend.api import stream  # noqa: E402
 from backend.api.auth import get_current_user  # noqa: E402
 from backend.services import pick_memory as pm  # noqa: E402
+from backend.services import resolve_progress  # noqa: E402
 from backend.services.stream_validator import ProbeResult  # noqa: E402
 from backend.services.torbox_service import TorBoxService  # noqa: E402
 
@@ -273,9 +274,43 @@ async def test_opened_and_closed_twice_moves_on_but_keeps_the_torrent(world):
     world.plays.append((t + .003, t + .004))
     second = await world.play(expire=False)
     assert second != "bone"
+    # The loading page says so, and a second request does not change the wording.
+    assert board()["message"] == "Different copy found — starting playback"
     assert await world.play(expire=False) == second
+    assert board()["message"] == "Different copy found — starting playback"
     await tidy(world)
     assert "bone" in world.library
+
+
+def board():
+    return next(iter(resolve_progress._BOARD.values()))
+
+
+async def open_twice(w):
+    t = time.time()
+    w.plays = [(t + .001, t + .002), (t + .003, t + .004)]
+
+
+async def test_only_copy_comes_back_and_says_so(world):
+    world.search = ["bone"]
+    assert await world.play() == "bone"
+    await open_twice(world)
+    assert await world.play(expire=False) == "bone"
+    assert board()["message"] == "No other copy found — playing the same one"
+
+
+async def test_copies_take_turns_once_all_were_skipped(world):
+    first = await world.play()
+    seen = [first]
+    for _ in range(12):
+        await open_twice(world)
+        nxt = await world.play(expire=False)
+        assert nxt != seen[-1]
+        assert board()["message"] == "Different copy found — starting playback"
+        seen.append(nxt)
+        if len(seen) > 2 and nxt == first:
+            break
+    assert seen[-1] == first and len(set(seen)) == len(seen) - 1
 
 
 async def test_skipped_copy_is_the_last_resort(world):
@@ -291,8 +326,13 @@ def test_judge():
     assert pm.judge(short, 0, now, False)[0] == "reject"
     assert pm.judge(short[:1], 0, now, False)[0] == "recheck"
     assert pm.judge(short, now, now, False)[0] == "ok"          # before this pick
-    assert pm.judge(short, 0, now, True)[0] == "recheck"        # watched before
-    assert pm.judge([(0, 4000)] + short, 0, now, False)[0] == "good"
+    assert pm.judge(short, 0, now, True)[0] == "reject"         # even if watched before
+    assert pm.judge([(0, 4000)] + short, 0, now, False)[0] == "reject"
+    assert pm.judge([(0, 4000)], 0, now, False)[0] == "good"
+    # Harry Potter, 27 Dec: open 66 s, then 43 s, third open 17 s later
+    hp = [(now - 135, now - 69), (now - 60, now - 17)]
+    assert pm.judge(hp, 0, now, True)[0] == "reject"
+    assert pm.judge([(now - 301, now - 200), (now - 60, now - 17)], 0, now, True)[0] == "recheck"
     assert pm.judge([(0, 10), (20, 30)], 0, now, False)[0] == "ok"  # long ago
 
 

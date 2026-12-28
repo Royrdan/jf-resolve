@@ -423,15 +423,18 @@ async def resolve_stream(
     feedback_settings = SettingsManager(db)
     await feedback_settings.load_cache()
     remember_picks = await feedback_settings.get("remember_picks_enabled", True)
+    switch_copy = False
     if remember_picks:
         title_key = (
             f"movie:{tmdb_id}" if media_type == "movie"
             else f"tv:{tmdb_id}:{season}:{episode}"
         )
-        if await pick_memory.check_feedback(
+        verdict = await pick_memory.check_feedback(
             cache_key, title_key, feedback_settings
-        ) != "ok":
+        )
+        if verdict != "ok":
             RESOLVE_CACHE.pop(cache_key, None)
+        switch_copy = verdict == "reject"
 
     if cache_key in RESOLVE_CACHE:
         ts, cached_url = RESOLVE_CACHE[cache_key]
@@ -446,6 +449,8 @@ async def resolve_stream(
     # `begin` yields to an already-active entry, so the coalesced waiter below
     # cannot rewind the leader's phase back to the start.
     resolve_progress.begin(cache_key, "Getting ready…")
+    if switch_copy:
+        resolve_progress.switching(cache_key)
 
     # Start of the wall clock the player actually experiences. Used by the walk
     # budget below, which has to measure the WHOLE resolve — library lookup +
@@ -1328,7 +1333,12 @@ async def resolve_stream(
                 return (_parse_stream_ref(u)[0] or "").lower()
 
             candidates = [u for u in candidates if _ref_hash(u) not in blocked]
-            candidates.sort(key=lambda u: _ref_hash(u) in skipped)
+            # Longest-ago skip first; one that failed in this very request last.
+            skip_times = await pick_memory.skip_times(state_key)
+            candidates.sort(
+                key=lambda u: skip_times.get(_ref_hash(u), float("inf"))
+                if _ref_hash(u) in skipped else 0.0
+            )
             if not candidates and direct_fallback_url is None:
                 raise HTTPException(
                     status_code=404, detail="Every known copy has failed"
@@ -2187,7 +2197,15 @@ async def resolve_stream(
         if final_url:
             RESOLVE_CACHE[cache_key] = (time.time(), final_url)
             await _remember(final_url)
-            resolve_progress.finish(cache_key, True, "Source found — starting playback")
+            served = ((served_refs.get(final_url) or ("",))[0] or "").lower()
+            same_copy = False
+            if switch_copy and served in skipped:
+                times = await pick_memory.skip_times(state_key)
+                same_copy = bool(times) and served == max(times, key=times.get)
+            resolve_progress.finish(
+                cache_key, True, "Source found — starting playback",
+                same_copy=same_copy,
+            )
         elif uncached_attempted and queued and queued <= rd_converter.no_match_hashes:
             # Fully downloaded, but none contains it: retrying can't help.
             what = "movie" if media_type == "movie" else "episode"

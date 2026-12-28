@@ -23,7 +23,7 @@ class RejectedCopy(Base):
     """A copy that must not be picked for a title again.
 
     hard=1: proven bad (dead, foreign, undecodable) - never used.
-    hard=0: opened and closed twice - used only if nothing else is left.
+    hard=0: opened three times within 5 minutes - used only if nothing else is left.
     """
 
     __tablename__ = "rejected_copies"
